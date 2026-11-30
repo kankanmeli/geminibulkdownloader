@@ -296,7 +296,18 @@ async function run() {
             res();
         });
     });
-    check('detach clears prefix', afterDetach === undefined, afterDetach);
+    // 5.2.0: the folder is kept briefly so the run's last download still lands in it...
+    check('detach keeps prefix briefly', !!(afterDetach && /\//.test(afterDetach.filename)), afterDetach);
+    // ...and cleared after PREFIX_CLEAR_DELAY_MS (8 s).
+    await new Promise((res) => setTimeout(res, 8300));
+    let afterDelay;
+    await new Promise((res) => {
+        onFilenameFn({ filename: 'image.png', referrer: 'https://gemini.google.com/app/x' }, (o) => {
+            afterDelay = o;
+            res();
+        });
+    });
+    check('detach clears prefix after delay', afterDelay === undefined, afterDelay);
 
     // onDetach clears tracking -> reattach on next click
     onDetachFn({ tabId: 42 });

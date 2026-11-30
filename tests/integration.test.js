@@ -69,7 +69,12 @@ function makeChrome(w) {
                     return;
                 }
                 if (msg.command === 'wait_for_download') {
-                    setTimeout(() => cb && cb({ status: 'success', found: !state.noDownload }), 0);
+                    // Like the real background: a found download carries its record,
+                    // with Gemini's filename (used for on-disk dedupe).
+                    const found = !state.noDownload;
+                    const id = (state.dlId = (state.dlId || 0) + 1);
+                    const download = found ? { id, filename: `Gemini_Generated_Image_t${id}.png` } : undefined;
+                    setTimeout(() => cb && cb({ status: 'success', found, download }), 0);
                     return;
                 }
                 if (msg.command === 'update_badge') {
@@ -105,7 +110,9 @@ function makeChrome(w) {
 function makeDom(html, opts = {}) {
     const dom = new JSDOM(`<!DOCTYPE html><html><head><title>Test Chat</title></head><body>${html}</body></html>`, {
         url: opts.url || URL_BASE,
-        runScripts: 'outside-only'
+        runScripts: 'outside-only',
+        // A real Gemini tab is visible; jsdom reports hidden unless told otherwise.
+        pretendToBeVisual: true
     });
     const w = dom.window;
     Object.defineProperty(w.HTMLElement.prototype, 'innerText', {
@@ -231,11 +238,15 @@ async function startRun(w, u) {
         check('resume: first done', btns[0].getAttribute('data-ext-done') === 'true');
     }
 
-    // 3 dedupe global
+    // 3 dedupe global: files saved by an earlier run are still on disk -> skipped after Reset
     {
         const w = makeDom(chatHtml(2));
-        w.__state.dedupeFound = true;
         const u = await loadAll(w);
+        await startRun(w, u);
+        u.reset.click();
+        await delay(20);
+        w.__state.clicks = [];
+        w.__state.dedupeFound = true;
         await startRun(w, u);
         check('dedupe: 0 clicks', w.__state.clicks.length === 0, w.__state.clicks.length);
         const btns = [...w.document.querySelectorAll('[data-test-id="download-generated-image-button"]')];
@@ -411,11 +422,15 @@ async function startRun(w, u) {
         );
     }
 
-    // 17 per-url dedupe
+    // 17 per-file dedupe: only the image whose file is still on disk is skipped
     {
         const w = makeDom(chatHtml(2));
-        w.__state.dedupeUrls.add('https://example.com/0.png');
         const u = await loadAll(w);
+        await startRun(w, u);
+        u.reset.click();
+        await delay(20);
+        w.__state.clicks = [];
+        w.__state.dedupeUrls.add('Gemini_Generated_Image_t1.png');
         await startRun(w, u);
         check('dedupe-url: 1 click', w.__state.clicks.length === 1, w.__state.clicks.length);
     }
@@ -479,7 +494,11 @@ async function startRun(w, u) {
     {
         const w = makeDom(chatHtml(220));
         const u = await loadAll(w);
-        await startRun(w, u);
+        // 220 images: allow more than startRun's 30 s (per-image result waits are
+        // timer-bound, slower on Windows' coarse timers).
+        u.start.click();
+        await delay(20);
+        await waitFor(() => !u.start.disabled, 180000, 'log cap run');
         const logEl = [...w.document.querySelectorAll('#gemini-ext-root div')].find(
             (d) => d.style && d.style.fontFamily === 'monospace'
         );

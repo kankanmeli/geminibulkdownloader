@@ -1,3 +1,4 @@
+/* global createImageBitmap, FileReader */
 // Runs in the page's MAIN world (see manifest). Watches Gemini's own full-resolution
 // image fetch (the final rd-gg/...=s0-d hop the download button makes) and reports it
 // to content.js via postMessage:

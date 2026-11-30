@@ -594,6 +594,7 @@
         } catch {}
     }
     function resetSignals() {
+        hookTrace = [];
         signals.active = true;
         signals.snack = null;
         signals.image = null;
@@ -792,12 +793,20 @@
             if (!chrome.runtime.lastError && res) applyFormat(res.geminiOutputFormat, false);
         });
     } catch {}
+    let hookTrace = [];
     // Messages from page-hook.js. Only accepted while a run is waiting on a click, and
     // validated, since any script in the page's main world could post them.
     function onHookMessage(e) {
         const d = e.data;
-        if (e.source !== window || !d || d.source !== 'gbd-hook') return;
-        if (!run.running || !signals.active) return;
+        if (!d || d.source !== 'gbd-hook') return;
+        // Diagnostics: remembered per click and reported if no JPG ends up arriving.
+        const note = (why) => {
+            hookTrace.push(`${d.type}:${why}`);
+            if (hookTrace.length > 10) hookTrace.shift();
+        };
+        if (e.source !== window) return note('foreign-source');
+        if (!run.running || !signals.active) return note(run.running ? 'between-clicks' : 'no-run');
+        note('ok');
         const w = Number(d.width);
         const h = Number(d.height);
         if (d.type === 'image') {
@@ -1572,7 +1581,7 @@
             timeout: 3000,
             waitId: 'w' + ++waitSeq + '-late'
         });
-        return r && r.found ? r.download : null;
+        return r && r.found ? r.download || {} : null;
     }
 
     // A hidden (background) tab isn't rendered: simulated clicks never reach Gemini's
@@ -1662,7 +1671,8 @@
             if (r.chromeBlocked) return { status: 'chromeBlocked' };
             if (r.savePicker) return { status: 'savepicker' };
             if (r.geminiFailed) return { status: 'geminiFailed' };
-            let download = r.download && r.download.found ? r.download.download : null;
+            // "found" is authoritative even if the record is missing (then no PNG removal).
+            let download = r.download && r.download.found ? r.download.download || {} : null;
             if (!download) {
                 download = await secondChance(target, clickAt, myRun);
                 if (!runActive(myRun) || run.stopRequested) return { status: 'aborted' };
@@ -1722,7 +1732,10 @@
                         log(`${label}: JPG save failed; PNG kept. ${(sr && sr.msg) || ''}`);
                     }
                 } else {
-                    log(`${label}: no JPG copy arrived; PNG kept.`);
+                    const trace = hookTrace.length ? hookTrace.join(', ') : 'none';
+                    log(
+                        `${label}: no JPG copy arrived; PNG kept. (hook: ${trace}; hook active=${document.documentElement.getAttribute('data-gbd-active')}, format=${document.documentElement.getAttribute('data-gbd-format')})`
+                    );
                 }
                 signals.jpg = null;
             }
@@ -2145,6 +2158,10 @@
     }
     async function retryWhere(kind) {
         if (run.running) return;
+        // Lock the controls before the first await, so the run can't look finished (or be
+        // started twice) while saved progress loads.
+        startBtn.disabled = true;
+        retryFailedBtn.disabled = true;
         // After a reload, statuses live only in saved progress, not on the page yet.
         await loadRunStatus();
         if (run.running) return;
@@ -2180,6 +2197,8 @@
         }
         if (count === 0) {
             log(kind === 'lowres' ? 'No low-res images to retry.' : 'No failed images to retry.');
+            startBtn.disabled = false;
+            retryFailedBtn.disabled = false;
             return;
         }
         log(`Retrying ${count} ${kind === 'lowres' ? 'low-res' : 'failed'} image(s).`);

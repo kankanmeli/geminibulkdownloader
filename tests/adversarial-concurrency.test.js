@@ -252,7 +252,9 @@ console.log('\n--- 3. Testing content.js Lifecycle, UI Stuck States, & Edge Case
 function makeContentDom(html, opts = {}) {
     const dom = new JSDOM(`<!DOCTYPE html><html><head><title>Test Chat</title></head><body>${html}</body></html>`, {
         url: opts.url || 'https://gemini.google.com/app/test',
-        runScripts: 'outside-only'
+        runScripts: 'outside-only',
+        // A real Gemini tab is visible; jsdom reports hidden unless told otherwise.
+        pretendToBeVisual: true
     });
     const w = dom.window;
     Object.defineProperty(w.HTMLElement.prototype, 'innerText', {
@@ -524,7 +526,8 @@ async function testContent() {
 
         startBtn.click();
         const startWait = Date.now();
-        while (startBtn.disabled && Date.now() - startWait < 5000) {
+        // Each failed attempt also does a "Gemini still busy?" second check; allow time.
+        while (startBtn.disabled && Date.now() - startWait < 30000) {
             await delay(10);
         }
 
@@ -544,7 +547,7 @@ async function testContent() {
 
         retryBtn.click();
         const retryWait = Date.now();
-        while (startBtn.disabled && Date.now() - retryWait < 5000) {
+        while (startBtn.disabled && Date.now() - retryWait < 30000) {
             await delay(10);
         }
 

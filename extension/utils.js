@@ -319,7 +319,7 @@
     /**
      * Check if a download item originated from Gemini.
      * Verifies referrer, MIME type, and item URL.
-     * @param {{referrer?: string, url?: string, mime?: string}|null|undefined} item
+     * @param {{referrer?: string, url?: string, mime?: string, filename?: string}|null|undefined} item
      * @returns {boolean}
      */
     ns.isGeminiDownload = function (item) {
