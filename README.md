@@ -1,88 +1,99 @@
-# Gemini Bulk Image Downloader (Auto-Pilot Pro v5.2.0) 🤖📸
+# Gemini Bulk Image Downloader (Auto-Pilot Pro) — v5.2.0
 
-A Chrome Extension (Manifest V3) that bulk-downloads high-resolution images from Google Gemini chats and the "My Stuff" (Images) gallery. It uses the Chrome Debugger API to simulate real hardware clicks, bypassing browser user-activation restrictions.
+A Chrome extension (Manifest V3) that downloads every generated image in a Google Gemini chat at full resolution, one after another, without you clicking each download button.
 
-## 🚀 Features
+It clicks Gemini's own **"Download full size"** button for each image, so you get exactly the file Gemini gives you (for example 2816×1536 or 2400×1792 PNG), optionally converted to a full-resolution JPG. The clicks are sent through Chrome's Debugger API so they count as real clicks, which Gemini and Chrome require to start a download.
 
-- **True Automation:** Bulk-download multiple images without repetitive manual clicks.
-- **Readiness-Based Queue:** Waits for Gemini's high-res button to become active and visible rather than relying on a rigid fixed timer.
-- **Virtualized Chat History Scanner:** "Load All" dynamic scanner targets Gemini's active scroll container (`infinite-scroller.chat-history`) to un-virtualize and index all images in long conversations.
-- **Resilient MV3 Service Worker:** Cold-start session persistence (`chrome.storage.session`) restores active queue state, and fallback polling (`chrome.downloads.search`) guarantees reliable download detection when the service worker wakes from inactivity.
-- **Cross-Platform Filesystem Security:** Sanitizes download folder and file names against directory traversal (`..`), Unix hidden dotfiles, and Windows NTFS reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`, `LPT1-9`). Enforces Windows `MAX_PATH` length budget protection (prefix <= 64 chars, filename <= 100 chars, relative path <= 165 chars).
-- **Download History Privacy & Oracle Protection:** Verifies target URLs and origins (`isGeminiUrl`, `isGeminiDownload`) to prevent cross-origin history queries or accidental hijacking of unrelated user downloads.
-- **PNG or JPG:** `Format: PNG/JPG` toggle. JPG mode re-encodes Gemini's own full-resolution file (92% quality, ~1.5 MB instead of ~10 MB) and saves it under Gemini's filename; the PNG is removed only when it is certain which file it is.
-- **Gemini-aware outcomes:** reads Gemini's own messages — "Couldn't download image." triggers a quick retry; "Downloaded. For higher resolution, try again later." marks the image **Low-res**, which is retried automatically (after 1 and 2 minutes) and replaced in place; **Retry Low-res** retries by hand.
-- **Gallery / Library:** the Library page (`/library`) is supported via its "Preview or open" tiles, but Gemini's Library downloads are 1408px JPEGs that all share one name; chat downloads are 2× larger. Google's sample cards on `/images` are ignored.
-- **Pro Queue Controls:** Pause/Resume, Skip, Force DL, Stop, and Retry Failed.
-- **Selection Mode:** Interactively select specific images to queue with "Download Selected".
-- **State Persistence & Resume:** Per-image completion and run states are persisted in `chrome.storage.local`, allowing interrupted runs to resume seamlessly.
-- **Real Deduplication:** Remembers each image's saved filename and skips it while that file is still on disk (Chrome's record is refreshed at run start, so files you delete are downloaded again).
-- **Per-Image Status Badges:** Visual status indicators (`Pending`, `Downloading`, `Low-res`, `Done`, `Skipped`, `Failed`) positioned at `top: 6px; left: 6px` to avoid colliding with Gemini's native controls.
-- **Automated Folder Organization:** Automatically organizes downloads into conversation-specific, dated subfolders (`<sanitized-title>_YYYYMMDD/`).
-- **Dynamic Badge States:** Extension action badge reflects live queue states: remaining count (red), paused (`II`, amber), completed (`OK`, green), and error (`!`, red).
-- **Completion Toast & Quick Access:** Displays completion toast notification and an "Open Folder" button to jump directly to the downloads directory.
-- **SPA Navigation Safety:** Monitors URL changes and terminates active queue operations cleanly when navigating between chats.
-- **Internationalization (i18n):** Multi-language UI panel supporting English (`en`), Spanish (`es`), French (`fr`), German (`de`), Hindi (`hi`), and Japanese (`ja`) with locale-independent selectors.
+> Not affiliated with, sponsored by, or endorsed by Google. For personal use; please follow Google's Terms of Service.
 
-## 🔐 Permissions
+## What it does
 
-The extension declares the following permissions in `extension/manifest.json`:
-- `activeTab`: Provides temporary access to the active Gemini tab when invoked by the user.
-- `debugger`: Required for `chrome.debugger` to dispatch synthetic hardware clicks and keyboard events (`Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`) to trigger high-resolution image downloads without user-activation restrictions.
-- `storage`: Persists run progress, completed image keys, and deduplication states in `chrome.storage.local`, and stores active tab state across service worker restarts in `chrome.storage.session`.
-- `downloads`: Searches existing downloads for deduplication (`chrome.downloads.search`), organizes downloaded images into dated subfolders (`chrome.downloads.onDeterminingFilename`), and opens the system download directory (`chrome.downloads.showDefaultFolder`).
-- `host_permissions: ["https://gemini.google.com/*"]`: Scopes debugger attachment and content script communication strictly to Google Gemini domains under least privilege.
+- **Downloads a whole chat:** **Load All** scrolls through the chat so Gemini loads every image, then **Start Queue** downloads them one at a time.
+- **Full resolution:** uses Gemini's own download (about 2× the size of the preview shown in the chat).
+- **PNG or JPG:** a **Format** toggle (remembered). JPG mode converts Gemini's full-size image at 92% quality, about 1.5 MB instead of about 10 MB, and keeps Gemini's filename. The PNG is removed only when the extension is sure which file it belongs to; otherwise it is kept.
+- **One folder per chat:** files are saved to `Downloads/<chat title>_<YYYYMMDD>/` (names are cleaned for Windows/macOS/Linux).
+- **Follows Gemini's own result messages** (English UI):
+  - "Couldn't download image." → retried after a few seconds.
+  - "Downloaded. For higher resolution, try again later." → Gemini saved a smaller copy; the image is marked **Low-res**, retried automatically after 1 and then 2 more minutes, and the small file is replaced in place. **Retry Low-res** retries by hand.
+- **Skips images you already have:** remembers each image's filename and skips it while that file is still on disk. Delete a file and the next run downloads it again.
+- **Resumes:** progress is saved per chat, so a stopped or interrupted run continues where it left off.
+- **Controls:** Pause/Resume, Skip (also works while waiting on a download), Force DL (stop waiting for the download button to become ready and click now), Stop, Retry Failed, Retry Low-res.
+- **Select mode:** click images to pick them, then **Download Selected**.
+- **Status labels** on each image (Pending, Downloading, Low-res, Done, Skipped, Failed) and a toolbar badge (remaining count, `II` paused, `OK` done, `!` problem).
 
-## 📂 Project Structure
+## Install
 
-- `extension/manifest.json` — Manifest V3 configuration, permissions, and script registrations.
-- `extension/background.js` — MV3 service worker handling debugger clicks, Escape key simulation, badge states, download search, and subfolder routing.
-- `extension/page-hook.js` — Runs inside the Gemini page: reports the size of Gemini's full-resolution file and, in JPG mode, a JPEG copy of it.
-- `extension/content.js` — Injected UI panel, queue engine, scroller, selection mode, gallery modal driver, and stats manager.
-- `extension/utils.js` — Pure utility helpers (time formatting, backoff delay, key generation, path sanitization, and URL security checks). Loaded in content script and service worker, and fully unit-tested in Node.
-- `extension/icons/` — Extension icons in 16x16, 48x48, and 128x128 PNG formats.
-- `types/globals.d.ts` — TypeScript ambient declaration file providing comprehensive type definitions for `GeminiBulkUtils`, `chrome` APIs, and Gemini DOM custom elements.
-- `jsconfig.json` — TypeScript/JavaScript project configuration for editor type-checking and validation.
-- `eslint.config.mjs` — Flat ESLint configuration enforcing code style and static analysis across runtime, scripts, and tests.
-- `package.json` — NPM project configuration, scripts, and devDependencies.
-- `scripts/sync-version.js` — Synchronizes version numbers between `package.json` and `extension/manifest.json`.
-- `tests/utils.test.js` — Unit tests for pure utility helpers in `extension/utils.js` (11 tests).
-- `tests/background.test.js` — Mocked Chrome extension service worker tests (33 tests).
-- `tests/integration.test.js` — JSDOM content script integration and queue state machine tests (57 tests).
-- `tests/security.test.js` — Path traversal, Windows filesystem constraints, Unicode/BiDi sanitization, and history oracle protection tests (22 tests).
-- `tests/adversarial-concurrency.test.js` — Concurrency, state machine edge cases, and lifecycle tests (24 tests).
-- `AGENTS.md` — Technical handoff documentation for human developers and AI agents.
-- `TESTING.md` — Comprehensive automated testing guide and manual validation checklist.
-- `SECURITY_AUDIT_REPORT.md` — Filesystem security, path sanitization, and privacy audit report.
-- `ZERO_TRUST_SECURITY_AUDIT.md` — Zero-trust threat model, CVE mitigation, and security invariant audit report.
-- `DOM_BREAKER_REPORT.md` — Live DOM inspection, viewport collision, and layout stress-test report.
-- `CHANGELOG.md` — Chronological release history and bug fixes.
-- `LICENSE` — MIT License.
+1. Download this repository (**Code → Download ZIP**) and unzip it, or clone it.
+2. Open `chrome://extensions` (also works in Chromium-based browsers such as Edge, Brave and BrowserOS).
+3. Turn on **Developer mode** (top right).
+4. Click **Load unpacked** and choose the `extension` folder inside the project (about 150 KB).
 
-## 🛠️ Installation
+After updating the files, click the extension's **reload** button on `chrome://extensions` and refresh the Gemini tab.
 
-1. Clone or download this repository.
-2. Open `chrome://extensions` in Google Chrome and enable **Developer mode** (toggle in top-right corner).
-3. Click **Load unpacked** and select the `extension/` subfolder (~86 KB).
+## Use
 
-## 📖 How to Use
+1. Open a Gemini chat that contains generated images.
+2. Click the red **⬇️ Auto-Pilot Pro** button (bottom right) to open the panel.
+3. Optional: click **Format** to choose PNG or JPG.
+4. Click **Load All**, wait for "Scan done", then click **Start Queue**.
+5. Keep the Gemini tab **visible** until the run finishes (see notes).
+6. **Open Folder** shows your downloads.
+   - **Reset** clears the run's progress (files already on disk are still skipped).
+   - **Clear Dedupe** forgets saved files, so everything downloads again.
 
-1. Navigate to a Google Gemini chat containing generated images (or visit the "Images" / "My Stuff" gallery).
-2. Click the floating **⬇️ Auto-Pilot Pro** pill at the bottom-right of the page to open the control panel.
-3. Click **Load All** to scan and index all images in the conversation history, then click **Start Queue**.
-4. *(Optional)* Click **Select** → click desired image containers → click **Download Selected** to download specific items.
-5. Use **Pause**, **Skip**, **Force DL**, or **Stop** as needed. Failed items can be re-attempted with **Retry Failed**, low-res ones with **Retry Low-res**.
-6. Click **Format** to switch between PNG and JPG (remembered).
-7. Click **Open Folder** to view saved files. **Reset** clears run progress (files already on disk are still skipped); **Clear Dedupe** forgets saved files so everything downloads again.
+## Good to know
 
-## ⚠️ Notes
+- **Debugging banner:** Chrome shows "…started debugging this browser" during a run. That's expected; it's how the extension sends real clicks. If you close the banner, the run continues (the extension reconnects on the next click).
+- **Keep the tab visible.** Chrome doesn't draw background tabs, so clicks can't reach the button. The run pauses with "keep the Gemini tab visible" and resumes on its own when you switch back.
+- **"Download multiple files" prompt.** If Chrome asks whether gemini.google.com may download multiple files, choose **Always allow**. Otherwise Chrome silently holds every further download; the extension detects this and stops with a message.
+- **Speed:** about 4–6 seconds per image; most of that is Gemini preparing the full-size file. Gemini only downloads one image at a time.
+- **Language:** Gemini's messages are recognised in English. In another UI language, low-res detection falls back to comparing the file's size with the preview.
+- **Library page:** the Library (`gemini.google.com/library`) can be used, but Gemini's own Library download gives smaller files (for example 1408×768 instead of 2816×1536 from the chat) that all share the name `Gemini_Generated_Image.jpeg`. For full-size files, download from the chats. Google's sample images on `/images` are ignored.
+- **4K / "Maximum size":** Gemini has a hidden 2K/4K size menu that Google enables per account. When it is not enabled, the extension downloads Gemini's normal full size.
+- **Panel language:** the panel follows your browser language (English, Spanish, French, German, Hindi, Japanese); labels added in 5.2.0 are English only.
 
-- Chrome displays a standard notification banner (*"Gemini Bulk Image Downloader started debugging this browser"*) while the queue is actively downloading; this is required by the Debugger API to dispatch hardware clicks.
-- Keep the Gemini tab visible: background tabs can't be clicked, so the queue pauses ("keep the Gemini tab visible") and resumes on its own.
-- If Chrome asks to allow Gemini to "download multiple files", choose **Always allow**; otherwise Chrome silently holds every further download and the queue stops with a message.
-- Gemini's messages are matched in English; with another UI language, low-res detection falls back to a size check.
-- Downloads are automatically saved into a subfolder named after the conversation title and date (e.g. `Gemini_Chat_Title_20261124/`).
+## Permissions
 
-## 🤝 Disclaimer
+| Permission | Why |
+|---|---|
+| `debugger` | Send real mouse clicks (and Escape) to Gemini's download button. |
+| `downloads` | Confirm each download started, put files in the chat's folder, check whether a saved file still exists, save JPG copies, open the downloads folder. Only files named `Gemini_Generated_Image_*` are looked up or changed. |
+| `storage` | Remember run progress, saved filenames and the PNG/JPG setting. |
+| `activeTab`, host access to `https://gemini.google.com/*` | Run only on Gemini. |
 
-This project is intended for personal and educational use. It is not affiliated with, sponsored by, or endorsed by Google. Please use responsibly in compliance with Google's Terms of Service.
+A small script (`page-hook.js`) runs inside the Gemini page. It only watches Gemini's own full-size image request during a run, to report the image's size and, in JPG mode, make the JPG copy. It passes Gemini's response through unchanged.
+
+## How it works (short)
+
+1. `content.js` adds the panel, finds each image's `download-generated-image-button`, scrolls it into view and asks the background script to click it.
+2. Gemini fetches the full-size image and saves it through a sandboxed frame (Chrome records it as `blob:null/…` with the name `Gemini_Generated_Image_<id>.png`).
+3. `background.js` recognises that download, credits it to that click only, and puts it in the chat's folder.
+4. The panel reads Gemini's result message ("Image downloaded", low-res or failure) and, in JPG mode, saves the JPG copy and removes that PNG.
+
+## Development
+
+Requires Node.js 22.15 or newer (CI uses Node 24).
+
+```bash
+npm install
+npm test           # 147 tests in 5 suites (utils, background, integration, security, concurrency)
+npm run lint
+npm run typecheck
+```
+
+Version bumps: edit `package.json`, then run `npm run sync-version`.
+
+| Path | Purpose |
+|---|---|
+| `extension/manifest.json` | Manifest V3 configuration |
+| `extension/background.js` | Service worker: clicks, download tracking, folders, JPG save, dedupe |
+| `extension/content.js` | Panel and download queue |
+| `extension/page-hook.js` | In-page helper for image size and JPG conversion |
+| `extension/utils.js` | Shared helpers (filename safety, keys, checks); unit-tested |
+| `tests/` | Node + jsdom test suites |
+| `AGENTS.md` | Technical handoff notes (architecture, Gemini behaviour relied on, known limitations) |
+| `CHANGELOG.md` | Release history |
+
+## License
+
+MIT — see `LICENSE`.

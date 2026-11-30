@@ -12,7 +12,8 @@ Last updated: 2026-11-27 (v5.2.0).
 - **Local folder (current, Windows):** `E:\AI Projects\geminibulkdownloader-main\` (not a git checkout). Originally developed on macOS.
 - **Extension unpacked directory:** `E:\AI Projects\geminibulkdownloader-main\extension\` — loaded unpacked in BrowserOS neo.
 - **Version:** 5.2.0 (manifest + package.json kept in sync via `npm run sync-version`)
-- **Node.js is not installed on this machine** — `npm test` has not been run for 5.2.0.
+- **Node.js 26 is installed** (Windows). `npm test` (147 tests), lint and typecheck pass for 5.2.0; CI runs on Node 24 (jsdom needs Node ≥ 22.15).
+- **Pushing:** this folder is not a git checkout. Clone the repo elsewhere, mirror the files in (excluding `.git`, `node_modules`), commit, push. Git and GitHub CLI are installed; `gh` is signed in as `kankanmeli`.
 
 ## 2. What it does
 Bulk-downloads high-resolution images from Google Gemini chats and the "My Stuff" (Images) gallery. Uses the Chrome Debugger API (`Input.dispatchMouseEvent`) to simulate real hardware clicks so browser user-activation restrictions do not block downloads.
