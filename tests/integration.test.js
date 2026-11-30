@@ -63,8 +63,8 @@ function makeChrome(w) {
                     setTimeout(() => cb && cb({ status: 'success' }), 0);
                     return;
                 }
-                if (msg.command === 'check_downloaded') {
-                    const found = !!state.dedupeFound || state.dedupeUrls.has(msg.url);
+                if (msg.command === 'check_file') {
+                    const found = !!state.dedupeFound || state.dedupeUrls.has(msg.name);
                     setTimeout(() => cb && cb({ status: 'success', found }), 0);
                     return;
                 }

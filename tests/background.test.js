@@ -163,12 +163,11 @@ async function run() {
     check('badge cleared', rec.badgeText.includes(''), rec.badgeText.slice(-2));
 
     // dedupe
-    r = await send({ command: 'check_downloaded', url: 'https://x/found.png' });
-    check('dedupe found', r.resp && r.resp.found === true, r.resp);
-    r = await send({ command: 'check_downloaded', url: 'https://x/progress.png' });
-    check('dedupe in-progress found', r.resp && r.resp.found === true, r.resp);
-    r = await send({ command: 'check_downloaded', url: 'https://x/missing.png' });
-    check('dedupe missing', r.resp && r.resp.found === false, r.resp);
+    // check_file only looks up Gemini_Generated_Image_* names (no history probing).
+    r = await send({ command: 'check_file', name: 'tax_statement.pdf' });
+    check('dedupe rejects non-Gemini names', r.resp && r.resp.found === false, r.resp);
+    r = await send({ command: 'check_file', name: '../Gemini_Generated_Image_abc.png' });
+    check('dedupe rejects path tricks', r.resp && r.resp.found === false, r.resp);
 
     // real download start verification
     const since = Date.now() - 5000;

@@ -331,6 +331,16 @@
         // If referrer is explicitly external, reject
         if (referrer && !ns.isGeminiReferrer(referrer)) return false;
 
+        // Gemini saves through a sandboxed iframe, so Chrome records the file as
+        // blob:null/<uuid>. Any site's sandboxed download looks the same, so also require
+        // Gemini's own filename (Gemini_Generated_Image_<id>.<ext>).
+        if (/^blob:null\//i.test(url)) {
+            const base = String(item.filename || '')
+                .split(/[\\/]/)
+                .pop();
+            return /^Gemini_Generated_Image_[A-Za-z0-9_-]+( \(\d+\))?\.(png|jpe?g|webp)$/i.test(base);
+        }
+
         // If URL is explicitly given and not from Google/Gemini, reject immediately
         if (url && !ns.isGeminiUrl(url)) return false;
 

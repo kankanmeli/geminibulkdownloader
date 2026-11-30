@@ -256,7 +256,7 @@ async function runAll() {
 
     console.log('\n=== SUITE 4: Background Service Worker Integration Tests ===');
 
-    await testAsync('4.1 background: check_downloaded blocks cross-origin download history oracle', async () => {
+    await testAsync('4.1 background: check_file blocks download history probing', async () => {
         // Setup isolated mock background
         const bgRec = { search: [] };
         let bgOnMessage;
@@ -284,7 +284,8 @@ async function runAll() {
             downloads: {
                 search(q, cb) {
                     bgRec.search.push(q);
-                    cb(q.url && q.url.includes('found') ? [{ id: 1, state: 'complete' }] : []);
+                    const hit = q.filenameRegex && q.filenameRegex.includes('found');
+                    cb(hit ? [{ id: 1, state: 'complete', exists: true }] : []);
                 },
                 showDefaultFolder() {},
                 onCreated: { addListener() {} },
@@ -311,22 +312,17 @@ async function runAll() {
 
         const sendMsg = (req) => new Promise((resolve) => bgOnMessage(req, { tab: { id: 101 } }, resolve));
 
-        // Probing an unauthorized external URL
-        const evilUrl = 'https://bank.com/tax_statement.pdf';
-        const res = await sendMsg({ command: 'check_downloaded', url: evilUrl });
-        assert.strictEqual(res.found, false, 'External URL must return found: false');
-        assert.ok(
-            !bgRec.search.some((s) => s.url === evilUrl),
-            'chrome.downloads.search must NOT be called for non-Gemini URLs'
-        );
+        // Probing an unrelated file name must not touch download history
+        const res = await sendMsg({ command: 'check_file', name: 'tax_statement.pdf' });
+        assert.strictEqual(res.found, false, 'Non-Gemini name must return found: false');
+        assert.strictEqual(bgRec.search.length, 0, 'chrome.downloads.search must NOT be called for non-Gemini names');
 
-        // Legitimate Gemini blob URL
-        const geminiUrl = 'blob:https://gemini.google.com/test-found-image';
-        const okRes = await sendMsg({ command: 'check_downloaded', url: geminiUrl });
-        assert.strictEqual(okRes.found, true, 'Gemini URL must be permitted to query history');
+        // A Gemini file name is looked up (filename regex, existing files only)
+        const okRes = await sendMsg({ command: 'check_file', name: 'Gemini_Generated_Image_found123.png' });
+        assert.strictEqual(okRes.found, true, 'Gemini name must be looked up');
         assert.ok(
-            bgRec.search.some((s) => s.url === geminiUrl),
-            'chrome.downloads.search should be called for Gemini URLs'
+            bgRec.search.some((s) => s.filenameRegex && s.filenameRegex.includes('Gemini_Generated_Image_found123')),
+            'chrome.downloads.search should be called with the Gemini file name'
         );
     });
 

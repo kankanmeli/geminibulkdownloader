@@ -1,4 +1,4 @@
-# Gemini Bulk Image Downloader (Auto-Pilot Pro v5.1.1) 🤖📸
+# Gemini Bulk Image Downloader (Auto-Pilot Pro v5.2.0) 🤖📸
 
 A Chrome Extension (Manifest V3) that bulk-downloads high-resolution images from Google Gemini chats and the "My Stuff" (Images) gallery. It uses the Chrome Debugger API to simulate real hardware clicks, bypassing browser user-activation restrictions.
 
@@ -10,12 +10,13 @@ A Chrome Extension (Manifest V3) that bulk-downloads high-resolution images from
 - **Resilient MV3 Service Worker:** Cold-start session persistence (`chrome.storage.session`) restores active queue state, and fallback polling (`chrome.downloads.search`) guarantees reliable download detection when the service worker wakes from inactivity.
 - **Cross-Platform Filesystem Security:** Sanitizes download folder and file names against directory traversal (`..`), Unix hidden dotfiles, and Windows NTFS reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`, `LPT1-9`). Enforces Windows `MAX_PATH` length budget protection (prefix <= 64 chars, filename <= 100 chars, relative path <= 165 chars).
 - **Download History Privacy & Oracle Protection:** Verifies target URLs and origins (`isGeminiUrl`, `isGeminiDownload`) to prevent cross-origin history queries or accidental hijacking of unrelated user downloads.
-- **Gallery (My Stuff) Support:** Automatically iterates over gallery cards (`[data-test-id="image-card"]`), opens modal dialogs, triggers high-resolution downloads, and auto-dismisses modals via Escape or fallback close-button clicks.
+- **PNG or JPG:** `Format: PNG/JPG` toggle. JPG mode re-encodes Gemini's own full-resolution file (92% quality, ~1.5 MB instead of ~10 MB) and saves it under Gemini's filename; the PNG is removed only when it is certain which file it is.
+- **Gemini-aware outcomes:** reads Gemini's own messages — "Couldn't download image." triggers a quick retry; "Downloaded. For higher resolution, try again later." marks the image **Low-res**, which is retried automatically (after 1 and 2 minutes) and replaced in place; **Retry Low-res** retries by hand.
+- **Gallery / Library:** the Library page (`/library`) is supported via its "Preview or open" tiles, but Gemini's Library downloads are 1408px JPEGs that all share one name; chat downloads are 2× larger. Google's sample cards on `/images` are ignored.
 - **Pro Queue Controls:** Pause/Resume, Skip, Force DL, Stop, and Retry Failed.
 - **Selection Mode:** Interactively select specific images to queue with "Download Selected".
 - **State Persistence & Resume:** Per-image completion and run states are persisted in `chrome.storage.local`, allowing interrupted runs to resume seamlessly.
-- **Real Deduplication:** Skips images already present in Chrome's download history via `chrome.downloads.search`.
-- **Low-Res Detection:** Detects low-resolution placeholders and waits briefly for full-resolution assets to load.
+- **Real Deduplication:** Remembers each image's saved filename and skips it while that file is still on disk (Chrome's record is refreshed at run start, so files you delete are downloaded again).
 - **Per-Image Status Badges:** Visual status indicators (`Pending`, `Downloading`, `Low-res`, `Done`, `Skipped`, `Failed`) positioned at `top: 6px; left: 6px` to avoid colliding with Gemini's native controls.
 - **Automated Folder Organization:** Automatically organizes downloads into conversation-specific, dated subfolders (`<sanitized-title>_YYYYMMDD/`).
 - **Dynamic Badge States:** Extension action badge reflects live queue states: remaining count (red), paused (`II`, amber), completed (`OK`, green), and error (`!`, red).
@@ -36,6 +37,7 @@ The extension declares the following permissions in `extension/manifest.json`:
 
 - `extension/manifest.json` — Manifest V3 configuration, permissions, and script registrations.
 - `extension/background.js` — MV3 service worker handling debugger clicks, Escape key simulation, badge states, download search, and subfolder routing.
+- `extension/page-hook.js` — Runs inside the Gemini page: reports the size of Gemini's full-resolution file and, in JPG mode, a JPEG copy of it.
 - `extension/content.js` — Injected UI panel, queue engine, scroller, selection mode, gallery modal driver, and stats manager.
 - `extension/utils.js` — Pure utility helpers (time formatting, backoff delay, key generation, path sanitization, and URL security checks). Loaded in content script and service worker, and fully unit-tested in Node.
 - `extension/icons/` — Extension icons in 16x16, 48x48, and 128x128 PNG formats.
@@ -69,13 +71,16 @@ The extension declares the following permissions in `extension/manifest.json`:
 2. Click the floating **⬇️ Auto-Pilot Pro** pill at the bottom-right of the page to open the control panel.
 3. Click **Load All** to scan and index all images in the conversation history, then click **Start Queue**.
 4. *(Optional)* Click **Select** → click desired image containers → click **Download Selected** to download specific items.
-5. Use **Pause**, **Skip**, **Force DL**, or **Stop** as needed. Failed items can be re-attempted with **Retry Failed**.
-6. Click **Open Folder** to view saved files in your operating system's file manager; click **Reset** to clear run and deduplication state.
+5. Use **Pause**, **Skip**, **Force DL**, or **Stop** as needed. Failed items can be re-attempted with **Retry Failed**, low-res ones with **Retry Low-res**.
+6. Click **Format** to switch between PNG and JPG (remembered).
+7. Click **Open Folder** to view saved files. **Reset** clears run progress (files already on disk are still skipped); **Clear Dedupe** forgets saved files so everything downloads again.
 
 ## ⚠️ Notes
 
 - Chrome displays a standard notification banner (*"Gemini Bulk Image Downloader started debugging this browser"*) while the queue is actively downloading; this is required by the Debugger API to dispatch hardware clicks.
-- Keep the Gemini tab active and visible in its window to ensure optimal rendering and timing.
+- Keep the Gemini tab visible: background tabs can't be clicked, so the queue pauses ("keep the Gemini tab visible") and resumes on its own.
+- If Chrome asks to allow Gemini to "download multiple files", choose **Always allow**; otherwise Chrome silently holds every further download and the queue stops with a message.
+- Gemini's messages are matched in English; with another UI language, low-res detection falls back to a size check.
 - Downloads are automatically saved into a subfolder named after the conversation title and date (e.g. `Gemini_Chat_Title_20261124/`).
 
 ## 🤝 Disclaimer

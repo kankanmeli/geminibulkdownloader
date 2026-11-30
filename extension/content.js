@@ -1,5 +1,5 @@
 // @ts-nocheck
-// Gemini Bulk Downloader - Content Script (v5.1.1)
+// Gemini Bulk Downloader - Content Script (v5.2.0)
 
 (function () {
     if (typeof window.__geminiBulkCleanup === 'function') {
@@ -36,7 +36,20 @@
         lowResWaitMs: 4000,
         galleryModalWaitMs: 8000,
         downloadStartWaitMs: 45000,
-        scrollSettleMs: 350
+        scrollSettleMs: 350,
+        // Full-res downloads have been 2x the on-page preview; a file under this ratio
+        // is Gemini's lower-resolution fallback.
+        lowResRatio: 1.2,
+        lowResRetryPasses: 2,
+        lowResRetryDelayMs: 60000,
+        busyWaitMs: 60000,
+        signalWaitMs: 2500,
+        jpgWaitMs: 6000,
+        jpgConvertWaitMs: 20000,
+        geminiFailRetryMs: 3000,
+        chromeBlockedMs: 6000,
+        maxJpgDataUrl: 80 * 1024 * 1024,
+        maxFileMap: 2000
     };
 
     // --- i18n (panel only; selectors are locale-independent) ---
@@ -58,6 +71,14 @@
             selecting: 'Selecting...',
             downloadSel: 'Download Selected',
             openFolder: 'Open Folder',
+            formatPng: 'Format: PNG',
+            formatJpg: 'Format: JPG',
+            retryLowRes: 'Retry Low-res',
+            chromeBlocked:
+                'Chrome is blocking further downloads from Gemini. Click the download icon in the address bar, choose "Always allow", then press Start again.',
+            tabHidden:'Waiting: keep the Gemini tab visible (background tabs cannot be clicked).',
+            lowres: 'Low-res',
+            savePickerStop: 'Gemini opened a save dialog instead of downloading; bulk download stopped.',
             reset: 'Reset',
             clearDedupe: 'Clear Dedupe',
             ready: 'Ready. Click Load All or Start.',
@@ -263,7 +284,11 @@
         startedAt: 0,
         activeTarget: null,
         outcomes: new Map(),
-        targetKeys: new Set()
+        targetKeys: new Set(),
+        // Images Gemini saved at lower resolution ("try again later"); retried in later passes.
+        lowres: new Map(),
+        lowresPasses: 0,
+        lowresPass: false
     };
     function bumpRunId() {
         run.id += 1;
@@ -280,15 +305,20 @@
         return counts;
     }
     function finishWithOutcome() {
+        if (run.lowres.size && run.lowresPasses < CONFIG.lowResRetryPasses && !run.stopRequested) {
+            scheduleLowResPass();
+            return;
+        }
         if (run.targetKeys.size) {
             for (const key of run.targetKeys) {
                 if (!run.outcomes.has(key)) run.outcomes.set(key, 'failed');
             }
         }
         const counts = outcomeCounts();
-        const partial = counts.failed + counts.skipped;
+        const lowres = run.lowres.size;
+        const partial = counts.failed + counts.skipped + lowres;
         const summary = partial
-            ? `Finished: ${counts.done} done, ${counts.failed} failed, ${counts.skipped} skipped.`
+            ? `Finished: ${counts.done} done${lowres ? ` (${lowres} kept at low-res)` : ''}, ${counts.failed} failed, ${counts.skipped} skipped.`
             : t('complete');
         log(summary);
         finishRun(summary, partial === 0, counts);
@@ -296,6 +326,49 @@
             updateBadge('!', counts.failed ? '#EF4444' : '#F59E0B');
             showToast(summary);
         }
+    }
+
+    // Gemini said "try again later" for some images: wait, then re-download only those,
+    // overwriting the low-res file in place.
+    async function scheduleLowResPass() {
+        const myRun = run.id;
+        run.lowresPasses++;
+        const waitMs = CONFIG.lowResRetryDelayMs * run.lowresPasses;
+        log(
+            `${run.lowres.size} image(s) saved at low-res. Retrying in ${Math.round(waitMs / 1000)}s (pass ${run.lowresPasses}/${CONFIG.lowResRetryPasses}).`
+        );
+        let end = Date.now() + waitMs;
+        while (Date.now() < end) {
+            if (!runActive(myRun)) return;
+            if (run.stopRequested) {
+                finishRun(t('stopped'), false);
+                return;
+            }
+            if (run.paused) end += 500;
+            else statusText.innerText = `Low-res retry in ${Math.ceil((end - Date.now()) / 1000)}s...`;
+            await sleep(500);
+        }
+        if (!runActive(myRun)) return;
+        let count = 0;
+        for (const x of getTargets()) {
+            const k = x.getAttribute('data-ext-key') || imageKey(x);
+            if (!run.lowres.has(k)) continue;
+            run.outcomes.delete(k);
+            ['data-ext-done', 'data-ext-skipped', 'data-ext-failed', 'data-ext-retries'].forEach((a) =>
+                x.removeAttribute(a)
+            );
+            setStatus(x, 'pending');
+            count++;
+        }
+        if (!count) {
+            // The low-res images are no longer on the page (navigation/re-render).
+            run.lowresPasses = CONFIG.lowResRetryPasses;
+            finishWithOutcome();
+            return;
+        }
+        run.lowresPass = true;
+        if (galleryMode) processGalleryQueue();
+        else processQueue();
     }
     let galleryMode = false;
     let selectionMode = false;
@@ -310,8 +383,48 @@
     let buttonObserver = null;
 
     // --- STORAGE ---
+    // Chat identity without query/hash, so "?hl=en-IN" (or none) is the same chat.
+    function pageHref() {
+        return location.origin + location.pathname;
+    }
     function storageKey() {
-        return U && U.storageKey ? U.storageKey(location.href) : 'gemini-dl-progress:' + location.href;
+        return U && U.storageKey ? U.storageKey(pageHref()) : 'gemini-dl-progress:' + pageHref();
+    }
+
+    // key -> Gemini filename we saved, so "already downloaded" can check the disk.
+    const FILE_MAP_KEY = 'gemini-dl-files';
+    let fileMap = Object.create(null);
+    function loadFileMap() {
+        return new Promise((resolve) => {
+            try {
+                chrome.storage.local.get(FILE_MAP_KEY, (res) => {
+                    const v = !chrome.runtime.lastError && res ? res[FILE_MAP_KEY] : null;
+                    fileMap =
+                        v && typeof v === 'object' && !Array.isArray(v)
+                            ? Object.assign(Object.create(null), v)
+                            : Object.create(null);
+                    resolve();
+                });
+            } catch {
+                resolve();
+            }
+        });
+    }
+    function rememberFile(key, name) {
+        if (!key || !name) return;
+        delete fileMap[key];
+        fileMap[key] = String(name).split(/[\\/]/).pop();
+        const keys = Object.keys(fileMap);
+        for (let i = 0; i < keys.length - CONFIG.maxFileMap; i++) delete fileMap[keys[i]];
+        try {
+            chrome.storage.local.set({ [FILE_MAP_KEY]: fileMap }, () => void chrome.runtime.lastError);
+        } catch {}
+    }
+    function clearFileMap() {
+        fileMap = Object.create(null);
+        try {
+            chrome.storage.local.remove(FILE_MAP_KEY, () => void chrome.runtime.lastError);
+        } catch {}
     }
     function downloadedKeySetKey() {
         return U && U.downloadedKeySetKey ? U.downloadedKeySetKey() : 'gemini-dl-downloaded';
@@ -421,7 +534,7 @@
                 const thumbSrc = thumb && (thumb.getAttribute('src') || thumb.src);
                 if (thumbSrc) {
                     const stable = 'gallery:' + thumbSrc;
-                    return U && U.imageKey ? U.imageKey(location.href, stable) : location.href + '::img::' + stable;
+                    return U && U.imageKey ? U.imageKey(pageHref(), stable) : pageHref() + '::img::' + stable;
                 }
             }
             const turnContainer =
@@ -446,10 +559,55 @@
                 const thumb = (img && img.querySelector('img')) || null;
                 if (thumb && thumb.src) finalIdx = 'src:' + thumb.src;
             }
-            return U && U.imageKey ? U.imageKey(location.href, finalIdx) : location.href + '::img::' + finalIdx;
+            return U && U.imageKey ? U.imageKey(pageHref(), finalIdx) : pageHref() + '::img::' + finalIdx;
         } catch {
-            return (U && U.imageKey ? U.imageKey(location.href, '') : location.href + '::') + Math.random();
+            return (U && U.imageKey ? U.imageKey(pageHref(), '') : pageHref() + '::') + Math.random();
         }
+    }
+
+    // --- GEMINI SIGNALS (per click) ---
+    // Gemini downloads one image at a time and reports the result in a short pop-up
+    // (English UI): "Image downloaded", "Downloaded. For higher resolution, try again
+    // later." (lower-res fallback) or "Couldn't download image.". page-hook.js reports
+    // the real size of the full-res file it saw and, in JPG mode, a JPEG copy.
+    const SNACK_SEL =
+        'mat-snack-bar-container, simple-snack-bar, .mat-mdc-snack-bar-container, .cdk-live-announcer-element';
+    const signals = { active: false, snack: null, image: null, jpg: null, savePicker: false };
+    let snackSeen = new WeakMap();
+    function classifySnack(txt) {
+        if (!txt || txt.length > 300) return null;
+        if (/couldn.?t download image/i.test(txt)) return 'failed';
+        if (/higher resolution,? try again later/i.test(txt)) return 'lowres';
+        if (/image downloaded/i.test(txt)) return 'ok';
+        return null;
+    }
+    function scanSnacks() {
+        try {
+            document.querySelectorAll(SNACK_SEL).forEach((box) => {
+                const txt = (box.textContent || '').trim();
+                if (snackSeen.get(box) === txt) return;
+                snackSeen.set(box, txt);
+                const kind = classifySnack(txt);
+                // failed/lowres outrank a plain "downloaded".
+                if (kind && !(kind === 'ok' && signals.snack)) signals.snack = kind;
+            });
+        } catch {}
+    }
+    function resetSignals() {
+        signals.active = true;
+        signals.snack = null;
+        signals.image = null;
+        signals.jpg = null;
+        signals.savePicker = false;
+        // Pop-ups already on screen belong to the previous image.
+        snackSeen = new WeakMap();
+        try {
+            document.querySelectorAll(SNACK_SEL).forEach((b) => snackSeen.set(b, (b.textContent || '').trim()));
+        } catch {}
+    }
+    function setHookActive(on) {
+        if (on) document.documentElement.setAttribute('data-gbd-active', '1');
+        else document.documentElement.removeAttribute('data-gbd-active');
     }
 
     function invalidateButtons() {
@@ -460,6 +618,7 @@
         if (buttonObserver) return;
         let pending = false;
         buttonObserver = new MutationObserver((mutations) => {
+            if (signals.active) scanSnacks();
             const hasExternal = mutations.some((m) => {
                 const t = m.target;
                 const el = t && t.nodeType === 1 ? t : t && t.parentElement;
@@ -475,7 +634,7 @@
             }, 150);
         });
         try {
-            buttonObserver.observe(document.body, { childList: true, subtree: true });
+            buttonObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
         } catch {}
     }
     function stopButtonObserver() {
@@ -507,7 +666,7 @@
     header.style.justifyContent = 'space-between';
     header.style.alignItems = 'center';
     const title = document.createElement('div');
-    title.innerText = `${t('title')} v5.1.1`;
+    title.innerText = `${t('title')} v5.2.0`;
     title.style.fontWeight = 'bold';
     const closeBtn = document.createElement('div');
     closeBtn.innerText = '✕';
@@ -611,11 +770,61 @@
     const openFolderBtn = createBtn(t('openFolder'), '#475569', () => {
         sendMessagePromise({ command: 'open_downloads_folder' });
     });
+    // --- OUTPUT FORMAT (PNG = Gemini's file as-is; JPG = full-res re-encode via page-hook.js) ---
+    let outputFormat = 'png';
+    const formatBtn = createBtn(t('formatPng'), '#0F766E', () => {
+        if (run.running) return;
+        applyFormat(outputFormat === 'jpg' ? 'png' : 'jpg', true);
+    });
+    function applyFormat(fmt, persist) {
+        outputFormat = fmt === 'jpg' ? 'jpg' : 'png';
+        document.documentElement.setAttribute('data-gbd-format', outputFormat);
+        formatBtn.innerText = t(outputFormat === 'jpg' ? 'formatJpg' : 'formatPng');
+        if (persist) {
+            try {
+                chrome.storage.local.set({ geminiOutputFormat: outputFormat });
+            } catch {}
+            log(`Output format: ${outputFormat.toUpperCase()}.`);
+        }
+    }
+    try {
+        chrome.storage.local.get('geminiOutputFormat', (res) => {
+            if (!chrome.runtime.lastError && res) applyFormat(res.geminiOutputFormat, false);
+        });
+    } catch {}
+    // Messages from page-hook.js. Only accepted while a run is waiting on a click, and
+    // validated, since any script in the page's main world could post them.
+    function onHookMessage(e) {
+        const d = e.data;
+        if (e.source !== window || !d || d.source !== 'gbd-hook') return;
+        if (!run.running || !signals.active) return;
+        const w = Number(d.width);
+        const h = Number(d.height);
+        if (d.type === 'image') {
+            if (w > 0 && h > 0 && w < 20000 && h < 20000) signals.image = { width: w, height: h };
+        } else if (d.type === 'jpg') {
+            if (
+                outputFormat === 'jpg' &&
+                !signals.jpg &&
+                typeof d.dataUrl === 'string' &&
+                d.dataUrl.length < CONFIG.maxJpgDataUrl &&
+                /^data:image\/jpeg;base64,/.test(d.dataUrl)
+            ) {
+                signals.jpg = { dataUrl: d.dataUrl, width: w, height: h };
+            }
+        } else if (d.type === 'savepicker') {
+            signals.savePicker = true;
+        }
+    }
+    window.addEventListener('message', onHookMessage);
+
     const resetBtn = createBtn(t('reset'), '#B91C1C', resetRun);
     const clearDedupeBtn = createBtn(t('clearDedupe'), '#92400E', () => {
         clearDownloadedKeys();
+        clearFileMap();
         log('Dedupe history cleared.');
     });
+    const retryLowResBtn = createBtn(t('retryLowRes'), '#C2410C', retryLowRes);
 
     [
         startBtn,
@@ -625,9 +834,11 @@
         skipBtn,
         stopBtn,
         retryFailedBtn,
+        retryLowResBtn,
         selectBtn,
         downloadSelBtn,
         openFolderBtn,
+        formatBtn,
         resetBtn,
         clearDedupeBtn
     ].forEach((b) => controls.appendChild(b));
@@ -776,7 +987,9 @@
         const searchRoot = (opts && opts.root) || document;
         if (!includeDialog && !opts && !buttonsDirty && cachedButtons) return cachedButtons;
         const preferred = Array.from(
-            searchRoot.querySelectorAll('[data-test-id="download-generated-image-button"], [data-test-id*="download"]')
+            // Exact id only: "download-dropdown-button" / "download-spinner" (split-button
+            // variant) must never be clicked as if they were the save button.
+            searchRoot.querySelectorAll('[data-test-id="download-generated-image-button"]')
         )
             .map((w) => (w.tagName === 'BUTTON' ? w : w.querySelector('button') || w))
             .filter((b) => {
@@ -830,7 +1043,14 @@
         if (!cards.length) cards = Array.from(document.querySelectorAll('[data-test-id="image-card"]'));
         if (!cards.length) cards = Array.from(document.querySelectorAll('button[aria-label^="Preview or open"]'));
         // keep innermost candidates only (host + inner share the test-id)
-        const innermost = cards.filter((c) => !cards.some((o) => o !== c && c.contains(o)));
+        let innermost = cards.filter((c) => !cards.some((o) => o !== c && c.contains(o)));
+        // /images now shows Google's own sample ideas (gstatic.com) in the same card
+        // element; they are not the user's images and must never be "downloaded".
+        innermost = innermost.filter((c) => {
+            const img = c.querySelector('img');
+            const src = (img && (img.getAttribute('src') || img.src)) || '';
+            return !/^https:\/\/[^/]*gstatic\.com\//i.test(src);
+        });
         const visible = innermost.filter((c) => {
             const r = c.getBoundingClientRect();
             return r.width > 0 && r.height > 0;
@@ -899,7 +1119,8 @@
         }
     }
     function handleSelectionClick(e) {
-        if (!selectionMode) return;
+        // During a run, every click inside an image is our own download click.
+        if (!selectionMode || run.running) return;
         const targets = getTargets();
         for (const target of targets) {
             const c = getStatusContainer(target);
@@ -978,12 +1199,24 @@
     }
 
     // --- REAL DEDUPE (chrome.downloads) ---
+    // Chrome's "file exists" record is stale for files deleted outside Chrome until it
+    // re-checks (seconds). Ask once per run, only if some image here has a recorded file.
+    async function primeFileCheck(targets, myRun) {
+        const any = targets.some((x) => fileMap[x.getAttribute('data-ext-key') || imageKey(x)]);
+        if (!any) return;
+        statusText.innerText = 'Checking which images are still on disk...';
+        const r = await sendMessagePromise({ command: 'prime_file_check' });
+        if (runActive(myRun) && r && r.waitedMs != null) log(`Checked files on disk (${Math.round(r.waitedMs / 100) / 10}s).`);
+    }
+
+    // Gemini's on-page image is a blob: URL that never matches the saved download, so
+    // dedupe by the Gemini filename we recorded for this image, and check the disk.
     async function isAlreadyDownloaded(target) {
         try {
-            const img = imageForTarget(target);
-            const src = img && img.src;
-            if (!src || src.startsWith('data:')) return false;
-            const resp = await sendMessagePromise({ command: 'check_downloaded', url: src });
+            const key = target.getAttribute('data-ext-key') || imageKey(target);
+            const name = fileMap[key];
+            if (!name) return false;
+            const resp = await sendMessagePromise({ command: 'check_file', name: name });
             return !!(resp && resp.found);
         } catch {
             return false;
@@ -1086,7 +1319,12 @@
         run.skipRequested = false;
         run.fastForward = false;
         run.stopRequested = false;
+        run.lowresPass = false;
         stopButtonObserver();
+        // Never leave the panel hidden (it is hidden around each click).
+        root.style.visibility = '';
+        signals.active = false;
+        setHookActive(false);
         if (run.activeTarget) {
             try {
                 if (run.activeTarget.getAttribute('data-ext-status') === 'downloading') {
@@ -1147,11 +1385,21 @@
         const myRun = bumpRunId();
         run.outcomes.clear();
         run.targetKeys.clear();
+        run.lowres.clear();
+        run.lowresPasses = 0;
+        run.lowresPass = false;
         run.paused = false;
         run.skipRequested = false;
         run.fastForward = false;
         run.stopRequested = false;
         run.startedAt = Date.now();
+        // Selection marks stay, but selection mode must not swallow our download clicks.
+        if (selectionMode) {
+            selectionMode = false;
+            selectBtn.innerText = t('select');
+            selectBtn.style.background = '#2563EB';
+        }
+        setHookActive(true);
         startBtn.innerText = t('start');
         startBtn.disabled = true;
         startBtn.style.opacity = '0.5';
@@ -1162,8 +1410,9 @@
 
         try {
             await loadDownloadedKeys();
+            await loadFileMap();
             if (!runActive(myRun)) return;
-            const prefixResp = await sendMessagePromise({ command: 'set_download_prefix', prefix: currentPrefix() });
+            const prefixResp = await sendMessagePromise({ command: 'set_download_prefix', prefix: currentPrefix(), format: outputFormat });
             if (!runActive(myRun)) return;
             if (prefixResp && prefixResp.status === 'busy') {
                 log('Another Gemini run is already organizing downloads.');
@@ -1199,6 +1448,10 @@
                 if (runStatus[k] === 'done' || downloadedKeys.has(k)) {
                     markTerminal(x, 'done');
                     resumed++;
+                } else if (runStatus[k] === 'lowres') {
+                    // Saved at low-res last time: try again, replacing that file.
+                    run.lowres.set(k, { fileId: null });
+                    setStatus(x, 'lowres');
                 } else if (runStatus[k] === 'failed') {
                     setStatus(x, 'failed');
                 } else if (runStatus[k] === 'skipped') {
@@ -1206,6 +1459,8 @@
                 }
             }
             if (resumed) log(`Resumed: ${resumed} already done.`);
+            await primeFileCheck(targets, myRun);
+            if (!runActive(myRun)) return;
 
             log(`Detected ${totalFound} ${galleryMode ? 'gallery cards' : 'images'}. Starting...`);
             statusText.innerText = `Detected ${totalFound}. Starting...`;
@@ -1243,6 +1498,310 @@
             await sleep(100);
         }
         return false;
+    }
+
+    // --- CLICK + CONFIRM (shared by chat and gallery queues) ---
+    let waitSeq = 0;
+    function previewWidth(target) {
+        const img = imageForTarget(target);
+        return (img && img.naturalWidth) || 0;
+    }
+    function baseName(p) {
+        return String(p || '')
+            .split(/[\\/]/)
+            .pop();
+    }
+    // Gemini allows one full-size download at a time and, while it runs, disables every
+    // download button - including the one being downloaded (verified live). Include
+    // dialogs, where the gallery's button lives.
+    function geminiBusy() {
+        try {
+            return getButtons({ includeDialog: true }).some(
+                (b) => b.disabled || b.getAttribute('aria-disabled') === 'true'
+            );
+        } catch {
+            return false;
+        }
+    }
+    async function waitForDownloadOrSignal(clickAt, myRun) {
+        const waitId = 'w' + ++waitSeq + '-' + clickAt;
+        let settled = false;
+        const download = sendMessagePromise({
+            command: 'wait_for_download',
+            since: clickAt,
+            timeout: CONFIG.downloadStartWaitMs,
+            waitId: waitId
+        }).then((r) => ({ download: r }));
+        let okSeenAt = 0;
+        const watcher = (async () => {
+            while (!settled) {
+                // Gemini says "Image downloaded" but Chrome recorded nothing: Chrome's
+                // "download multiple files" prompt is holding it. Every later image would
+                // fail the same way, so stop and tell the user.
+                if (signals.snack === 'ok' && !okSeenAt) okSeenAt = Date.now();
+                if (okSeenAt && Date.now() - okSeenAt > CONFIG.chromeBlockedMs) return { chromeBlocked: true };
+                await sleep(250);
+                if (settled) return null;
+                if (!runActive(myRun)) return { aborted: true };
+                if (run.stopRequested) return { aborted: true };
+                if (run.skipRequested) return { skipped: true };
+                if (signals.savePicker) return { savePicker: true };
+                if (signals.snack === 'failed') return { geminiFailed: true };
+            }
+            return null;
+        })();
+        const r = await Promise.race([download, watcher]);
+        settled = true;
+        if (!r || !r.download) sendMessagePromise({ command: 'cancel_wait', waitId: waitId });
+        return r || { aborted: true };
+    }
+    // The 45 s wait ran out. If Gemini is still busy with this image, the download is just
+    // slow: wait for it rather than re-clicking (which would duplicate it, or credit it to
+    // the next image).
+    async function secondChance(target, clickAt, myRun) {
+        const start = Date.now();
+        while (geminiBusy() && Date.now() - start < CONFIG.busyWaitMs) {
+            if (!runActive(myRun) || signals.snack === 'failed' || run.skipRequested || run.stopRequested) return null;
+            statusText.innerText = 'Gemini is still preparing the image...';
+            await sleep(500);
+        }
+        if (!runActive(myRun)) return null;
+        const r = await sendMessagePromise({
+            command: 'wait_for_download',
+            since: clickAt,
+            timeout: 3000,
+            waitId: 'w' + ++waitSeq + '-late'
+        });
+        return r && r.found ? r.download : null;
+    }
+
+    // A hidden (background) tab isn't rendered: simulated clicks never reach Gemini's
+    // button and timers are throttled. Wait, event-driven, until the tab is visible.
+    function waitVisible(myRun) {
+        if (!document.hidden) return Promise.resolve(true);
+        log(t('tabHidden'));
+        statusText.innerText = t('tabHidden');
+        updateBadge('II', '#F59E0B');
+        return new Promise((resolve) => {
+            const check = () => {
+                if (!runActive(myRun) || run.stopRequested) {
+                    cleanup();
+                    resolve(false);
+                } else if (!document.hidden) {
+                    cleanup();
+                    log('Tab visible again; resuming.');
+                    resolve(true);
+                }
+            };
+            const iv = setInterval(check, 1000);
+            const cleanup = () => {
+                clearInterval(iv);
+                document.removeEventListener('visibilitychange', check);
+            };
+            document.addEventListener('visibilitychange', check);
+        });
+    }
+
+    // Clicks clickEl (target's download button) and reports what happened:
+    // done | lowres | geminiFailed | nodl | clickError | savepicker | aborted
+    async function clickAndConfirm(target, clickEl, label, myRun, rescroll, key) {
+        if (!(await waitVisible(myRun)) || !runActive(myRun)) return { status: 'aborted' };
+        if (rescroll) {
+            clickEl.scrollIntoView({ behavior: 'instant', block: 'center' });
+            await sleep(CONFIG.scrollSettleMs);
+            if (!runActive(myRun)) return { status: 'aborted' };
+        }
+        const prevVisibility = root.style.visibility;
+        let overwriteName = '';
+        // Our fixed panel (bottom-right) can cover Gemini's right-aligned download button.
+        root.style.visibility = 'hidden';
+        try {
+            let rect = clickEl.getBoundingClientRect();
+            let x = rect.left + rect.width / 2;
+            let y = rect.top + rect.height / 2;
+            // Gemini's scroller can shift content after scrollIntoView; re-scroll until clickable.
+            for (let i = 0; rescroll && i < 5 && !clickPointClear(clickEl, x, y); i++) {
+                clickEl.scrollIntoView({ behavior: 'instant', block: 'center' });
+                await sleep(CONFIG.scrollSettleMs);
+                if (!runActive(myRun)) return { status: 'aborted' };
+                rect = clickEl.getBoundingClientRect();
+                x = rect.left + rect.width / 2;
+                y = rect.top + rect.height / 2;
+            }
+            // Re-assert the chat folder every click: dismissing Chrome's debugging banner
+            // detaches the debugger, which clears it in the background.
+            await sendMessagePromise({ command: 'set_download_prefix', prefix: currentPrefix() });
+            // Retrying a low-res image: replace exactly the file saved last time.
+            const lowEntry = key ? run.lowres.get(key) : null;
+            if (lowEntry && lowEntry.fileId != null) {
+                const ar = await sendMessagePromise({ command: 'expect_overwrite', replaceId: lowEntry.fileId });
+                overwriteName = ar && ar.armed ? ar.name : '';
+                if (!runActive(myRun)) return { status: 'aborted' };
+            }
+            resetSignals();
+            const clickAt = Date.now();
+            let response;
+            if (!clickPointClear(clickEl, x, y)) {
+                log(`${label}: button covered; using DOM click.`);
+                try {
+                    clickEl.click();
+                } catch {}
+                response = { status: 'success' };
+            } else {
+                response = await sendMessagePromise({ command: 'simulate_click', x: x, y: y });
+            }
+            root.style.visibility = prevVisibility;
+            if (!runActive(myRun)) return { status: 'aborted' };
+            if (!response || response.status !== 'success') {
+                return { status: 'clickError', msg: response ? response.msg : 'Unknown' };
+            }
+
+            const r = await waitForDownloadOrSignal(clickAt, myRun);
+            if (r.aborted || !runActive(myRun)) return { status: 'aborted' };
+            if (r.skipped) return { status: 'skipped' };
+            if (r.chromeBlocked) return { status: 'chromeBlocked' };
+            if (r.savePicker) return { status: 'savepicker' };
+            if (r.geminiFailed) return { status: 'geminiFailed' };
+            let download = r.download && r.download.found ? r.download.download : null;
+            if (!download) {
+                download = await secondChance(target, clickAt, myRun);
+                if (!runActive(myRun) || run.stopRequested) return { status: 'aborted' };
+                if (run.skipRequested) return { status: 'skipped' };
+                if (signals.snack === 'failed') return { status: 'geminiFailed' };
+                if (!download) return { status: 'nodl' };
+                log(`${label}: download arrived late; counted.`);
+            }
+
+            // Gemini's result pop-up follows the download by ~0.5 s.
+            const t0 = Date.now();
+            while (!signals.snack && Date.now() - t0 < CONFIG.signalWaitMs) {
+                await sleep(150);
+                if (!runActive(myRun)) return { status: 'aborted' };
+            }
+            // Without Gemini's verdict, the size report is the only evidence: give it a moment.
+            const t2 = Date.now();
+            while (signals.snack !== 'ok' && !signals.image && Date.now() - t2 < 1500) {
+                await sleep(150);
+                if (!runActive(myRun)) return { status: 'aborted' };
+            }
+            const preview = previewWidth(target);
+            const size = signals.image;
+            const sizeLow = !!(size && preview > 0 && size.width < preview * CONFIG.lowResRatio);
+            // Gemini's own "Image downloaded" is authoritative; the size check only decides
+            // when no verdict was seen (e.g. Gemini reworded its messages).
+            const low = signals.snack === 'lowres' || (signals.snack !== 'ok' && sizeLow);
+            const lowReason = signals.snack === 'lowres' ? "Gemini's low-res message" : sizeLow ? 'size check' : '';
+
+            let savedName = baseName(download.filename);
+            let fileId = download.id;
+            if (outputFormat === 'jpg') {
+                const t1 = Date.now();
+                // If the hook already reported this image, it is mid-conversion (the first
+                // large image in a fresh tab took > 6 s): wait longer before giving up.
+                const jpgWait = () => (signals.image ? CONFIG.jpgConvertWaitMs : CONFIG.jpgWaitMs);
+                while (!signals.jpg && Date.now() - t1 < jpgWait()) {
+                    await sleep(150);
+                    if (!runActive(myRun)) return { status: 'aborted' };
+                }
+                if (signals.jpg) {
+                    const sr = await sendMessagePromise({
+                        command: 'save_jpg',
+                        dataUrl: signals.jpg.dataUrl,
+                        replaceId: download.id,
+                        pngName: download.filename,
+                        overwriteName: overwriteName
+                    });
+                    if (sr && sr.status === 'success') {
+                        savedName = sr.filename;
+                        fileId = sr.id;
+                        log(`${label}: saved JPG ${signals.jpg.width}x${signals.jpg.height}.`);
+                        if (sr.ambiguous) {
+                            log(`${label}: another Gemini download arrived at the same time; PNG kept to be safe.`);
+                        }
+                    } else {
+                        log(`${label}: JPG save failed; PNG kept. ${(sr && sr.msg) || ''}`);
+                    }
+                } else {
+                    log(`${label}: no JPG copy arrived; PNG kept.`);
+                }
+                signals.jpg = null;
+            }
+            return {
+                status: low ? 'lowres' : 'done',
+                download: download,
+                savedName: savedName,
+                fileId: fileId,
+                replacedLowRes: !!overwriteName,
+                width: size ? size.width : 0,
+                lowReason: lowReason
+            };
+        } finally {
+            root.style.visibility = prevVisibility;
+            signals.active = false;
+            // Never leave an overwrite armed: if this click produced no file, the next
+            // image's file would otherwise replace this image's low-res copy.
+            if (overwriteName) sendMessagePromise({ command: 'expect_overwrite' });
+        }
+    }
+
+    // Records a clickAndConfirm result on the target. Returns 'abort' if the run ended.
+    async function applyClickOutcome(target, key, label, res, myRun) {
+        run.activeTarget = null;
+        if (res.status === 'skipped') {
+            run.skipRequested = false;
+            log(`${label}: skipped.`);
+            markTerminal(target, 'skipped');
+            saveRunStatus(key, 'skipped');
+            return runActive(myRun) ? 'ok' : 'abort';
+        }
+        if (res.status === 'done' || res.status === 'lowres') {
+            markTerminal(target, 'done');
+            if (res.status === 'lowres') {
+                setStatus(target, 'lowres');
+                run.lowres.set(key, { fileId: res.fileId });
+                saveRunStatus(key, 'lowres');
+                log(`${label}: saved at low-res (${res.width || '?'}px, ${res.lowReason}); will retry later.`);
+            } else {
+                const wasLow = run.lowres.delete(key);
+                log(
+                    wasLow
+                        ? res.replacedLowRes
+                            ? `${label}: full-res saved over the low-res copy.`
+                            : `${label}: full-res saved (low-res copy kept alongside).`
+                        : `${label}: downloaded.`
+                );
+                saveRunStatus(key, 'done');
+                downloadedKeys.add(key);
+                persistDownloadedKeys();
+                rememberFile(key, res.savedName);
+            }
+            refreshStats();
+            await sleep(CONFIG.postClickMs);
+            return runActive(myRun) ? 'ok' : 'abort';
+        }
+        const retries = incRetries(target);
+        const why =
+            res.status === 'geminiFailed'
+                ? "Gemini couldn't download the image"
+                : res.status === 'clickError'
+                  ? 'debugger error: ' + (res.msg || 'Unknown')
+                  : 'click sent but no download started';
+        log(`${label}: ${why} (retry ${retries}).`);
+        if (retries >= CONFIG.maxRetries) {
+            log(`Failed ${label} after ${retries} attempts.`);
+            markTerminal(target, 'failed');
+            saveRunStatus(key, 'failed');
+            updateBadge('!', '#EF4444');
+            await sleep(1000);
+            return runActive(myRun) ? 'ok' : 'abort';
+        }
+        setStatus(target, 'pending');
+        statusText.innerText = 'Retrying...';
+        await interruptibleSleep(
+            res.status === 'geminiFailed' ? CONFIG.geminiFailRetryMs : backoffDelay(retries),
+            myRun
+        );
+        return runActive(myRun) ? 'ok' : 'abort';
     }
 
     // --- NORMAL QUEUE ---
@@ -1391,74 +1950,19 @@
                 log(`Img ${itemNum}: Clicking via Debugger...`);
                 statusText.innerText = `Img ${itemNum}: DOWNLOADING...`;
 
-                const rect = nextTarget.getBoundingClientRect();
-                const clickX = rect.left + rect.width / 2;
-                const clickY = rect.top + rect.height / 2;
-                const clickAt = Date.now();
-                let response;
-                if (!clickPointClear(nextTarget, clickX, clickY)) {
-                    log(`Img ${itemNum}: button covered; using DOM click.`);
-                    try {
-                        nextTarget.click();
-                    } catch {}
-                    response = { status: 'success' };
-                } else {
-                    response = await sendMessagePromise({ command: 'simulate_click', x: clickX, y: clickY });
-                }
-                if (!runActive(myRun)) return;
-
-                if (response && response.status === 'success') {
-                    const download = await sendMessagePromise({
-                        command: 'wait_for_download',
-                        since: clickAt,
-                        timeout: CONFIG.downloadStartWaitMs
-                    });
-                    if (!runActive(myRun)) return;
-                    if (!download || !download.found) {
-                        const retries = incRetries(nextTarget);
-                        log(`Img ${itemNum}: click sent but no download started (retry ${retries}).`);
-                        if (retries >= CONFIG.maxRetries) {
-                            log(`Failed Image ${itemNum}: no download after ${retries} attempts.`);
-                            markTerminal(nextTarget, 'failed');
-                            saveRunStatus(key, 'failed');
-                            updateBadge('!', '#EF4444');
-                            run.activeTarget = null;
-                            await sleep(1000);
-                            continue;
-                        }
-                        statusText.innerText = 'No download started. Retrying...';
-                        setStatus(nextTarget, 'pending');
-                        run.activeTarget = null;
-                        await interruptibleSleep(backoffDelay(retries), myRun);
-                        continue;
-                    }
-                    markTerminal(nextTarget, 'done');
-                    refreshStats();
-                    log(`Img ${itemNum}: downloaded.`);
-                    saveRunStatus(key, 'done');
-                    downloadedKeys.add(key);
-                    persistDownloadedKeys();
-                    run.activeTarget = null;
-                    await sleep(CONFIG.postClickMs);
-                    if (!runActive(myRun)) return;
-                } else {
-                    const retries = incRetries(nextTarget);
-                    log('Debugger Error: ' + (response ? response.msg : 'Unknown') + ' (retry ' + retries + ')');
-                    if (retries >= CONFIG.maxRetries) {
-                        log(`Failed Image ${itemNum} after ${retries} failures.`);
-                        markTerminal(nextTarget, 'failed');
-                        saveRunStatus(key, 'failed');
-                        updateBadge('!', '#EF4444');
-                        run.activeTarget = null;
-                        await sleep(1000);
-                        continue;
-                    }
-                    statusText.innerText = 'Error. Retrying...';
+                const res = await clickAndConfirm(nextTarget, nextTarget, `Img ${itemNum}`, myRun, true, key);
+                if (res.status === 'aborted' || !runActive(myRun)) return;
+                if (res.status === 'savepicker' || res.status === 'chromeBlocked') {
+                    const msg = t(res.status === 'savepicker' ? 'savePickerStop' : 'chromeBlocked');
+                    log(msg);
                     setStatus(nextTarget, 'pending');
-                    run.activeTarget = null;
-                    await interruptibleSleep(backoffDelay(retries), myRun);
-                    if (!runActive(myRun)) return;
+                    finishRun(msg, false);
+                    updateBadge('!', '#EF4444');
+                    showToast(msg);
+                    return;
                 }
+                const handled = await applyClickOutcome(nextTarget, key, `Img ${itemNum}`, res, myRun);
+                if (handled === 'abort') return;
             }
         } catch (e) {
             if (!runActive(myRun)) return;
@@ -1602,67 +2106,21 @@
                 }
 
                 if (ready) {
-                    const rect = dlBtn.getBoundingClientRect();
-                    const clickX = rect.left + rect.width / 2;
-                    const clickY = rect.top + rect.height / 2;
-                    const clickAt = Date.now();
-                    let response;
-                    if (!clickPointClear(dlBtn, clickX, clickY)) {
-                        log(`Card ${itemNum}: button covered; using DOM click.`);
-                        try {
-                            dlBtn.click();
-                        } catch {}
-                        response = { status: 'success' };
-                    } else {
-                        response = await sendMessagePromise({ command: 'simulate_click', x: clickX, y: clickY });
+                    const res = await clickAndConfirm(next, dlBtn, `Card ${itemNum}`, myRun, false, key);
+                    if (res.status === 'aborted' || !runActive(myRun)) return;
+                    await dismissGalleryModal();
+                    if (res.status === 'savepicker' || res.status === 'chromeBlocked') {
+                        const msg = t(res.status === 'savepicker' ? 'savePickerStop' : 'chromeBlocked');
+                        log(msg);
+                        setStatus(next, 'pending');
+                        finishRun(msg, false);
+                        updateBadge('!', '#EF4444');
+                        showToast(msg);
+                        return;
                     }
-                    if (!runActive(myRun)) return;
-                    if (response && response.status === 'success') {
-                        const download = await sendMessagePromise({
-                            command: 'wait_for_download',
-                            since: clickAt,
-                            timeout: CONFIG.downloadStartWaitMs
-                        });
-                        if (!runActive(myRun)) return;
-                        if (!download || !download.found) {
-                            const retries = incRetries(next);
-                            log(`Card ${itemNum}: no download started (retry ${retries}).`);
-                            if (retries >= CONFIG.maxRetries) {
-                                log(`Failed Card ${itemNum}: no download after ${retries} attempts.`);
-                                markTerminal(next, 'failed');
-                                saveRunStatus(key, 'failed');
-                                updateBadge('!', '#EF4444');
-                            } else {
-                                setStatus(next, 'pending');
-                                run.activeTarget = null;
-                                await dismissGalleryModal();
-                                await interruptibleSleep(backoffDelay(retries), myRun);
-                                continue;
-                            }
-                        } else {
-                            markTerminal(next, 'done');
-                            log(`Card ${itemNum}: downloaded.`);
-                            saveRunStatus(key, 'done');
-                            downloadedKeys.add(key);
-                            persistDownloadedKeys();
-                        }
-                    } else {
-                        const retries = incRetries(next);
-                        log('Debugger Error: ' + (response ? response.msg : 'Unknown') + ' (retry ' + retries + ')');
-                        if (retries >= CONFIG.maxRetries) {
-                            log(`Failed Card ${itemNum} after ${retries} failures.`);
-                            markTerminal(next, 'failed');
-                            saveRunStatus(key, 'failed');
-                            updateBadge('!', '#EF4444');
-                        } else {
-                            statusText.innerText = 'Error. Retrying...';
-                            setStatus(next, 'pending');
-                            run.activeTarget = null;
-                            await dismissGalleryModal();
-                            await interruptibleSleep(backoffDelay(retries), myRun);
-                            continue;
-                        }
-                    }
+                    const handled = await applyClickOutcome(next, key, `Card ${itemNum}`, res, myRun);
+                    if (handled === 'abort') return;
+                    continue;
                 } else {
                     log(`Card ${itemNum}: download not ready.`);
                     markTerminal(next, 'skipped');
@@ -1679,13 +2137,32 @@
         }
     }
 
-    async function retryFailed() {
+    function retryFailed() {
+        return retryWhere('failed');
+    }
+    function retryLowRes() {
+        return retryWhere('lowres');
+    }
+    async function retryWhere(kind) {
+        if (run.running) return;
+        // After a reload, statuses live only in saved progress, not on the page yet.
+        await loadRunStatus();
         if (run.running) return;
         const targets = getTargets();
         let count = 0;
         run.targetKeys.clear();
+        // Keep which file each low-res image was saved to, so the retry overwrites it.
+        const prevLow = new Map(run.lowres);
+        run.lowres.clear();
         for (const x of targets) {
-            if (x.getAttribute('data-ext-failed') === 'true' || x.getAttribute('data-ext-status') === 'failed') {
+            const savedKey = x.getAttribute('data-ext-key') || imageKey(x);
+            const matches =
+                kind === 'lowres'
+                    ? x.getAttribute('data-ext-status') === 'lowres' || runStatus[savedKey] === 'lowres'
+                    : x.getAttribute('data-ext-failed') === 'true' ||
+                      x.getAttribute('data-ext-status') === 'failed' ||
+                      runStatus[savedKey] === 'failed';
+            if (matches) {
                 const k = x.getAttribute('data-ext-key') || imageKey(x);
                 try {
                     run.outcomes.delete(k);
@@ -1697,18 +2174,34 @@
                 x.style.backgroundColor = '';
                 setStatus(x, 'pending');
                 run.targetKeys.add(k);
+                if (kind === 'lowres') run.lowres.set(k, prevLow.get(k) || { fileId: null });
                 count++;
             }
         }
         if (count === 0) {
-            log('No failed images to retry.');
+            log(kind === 'lowres' ? 'No low-res images to retry.' : 'No failed images to retry.');
             return;
         }
-        log(`Retrying ${count} failed image(s).`);
-        statusText.innerText = `Retrying ${count} failed...`;
+        log(`Retrying ${count} ${kind === 'lowres' ? 'low-res' : 'failed'} image(s).`);
+        statusText.innerText = `Retrying ${count}...`;
         run.running = true;
         const myRun = bumpRunId();
-        run.selectedOnly = false;
+        // A manual low-res retry is a single pass (no automatic extra passes).
+        run.lowresPass = kind === 'lowres';
+        run.lowresPasses = kind === 'lowres' ? CONFIG.lowResRetryPasses : 0;
+        if (selectionMode) {
+            selectionMode = false;
+            selectBtn.innerText = t('select');
+            selectBtn.style.background = '#2563EB';
+        }
+        setHookActive(true);
+        await loadFileMap();
+        await primeFileCheck(targets.filter((x) => run.targetKeys.has(x.getAttribute('data-ext-key') || imageKey(x))), myRun);
+        if (!runActive(myRun)) return;
+        // Only the images being retried: after a reload nothing else carries an outcome,
+        // so without this scope the queue would re-download every image.
+        run.selectedOnly = true;
+        totalFound = count;
         run.paused = false;
         run.stopRequested = false;
         run.skipRequested = false;
@@ -1721,7 +2214,7 @@
         loadBtn.disabled = true;
         retryFailedBtn.disabled = true;
         startButtonObserver();
-        await sendMessagePromise({ command: 'set_download_prefix', prefix: currentPrefix() });
+        await sendMessagePromise({ command: 'set_download_prefix', prefix: currentPrefix(), format: outputFormat });
         if (!runActive(myRun)) return;
         if (galleryMode) processGalleryQueue();
         else processQueue();
@@ -1799,7 +2292,9 @@
         stopButtonObserver();
         try {
             document.removeEventListener('click', handleSelectionClick, true);
+            window.removeEventListener('message', onHookMessage);
         } catch {}
+        setHookActive(false);
         try {
             window.removeEventListener('beforeunload', handleUnload);
             window.removeEventListener('pagehide', handleUnload);

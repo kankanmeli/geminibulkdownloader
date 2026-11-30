@@ -237,7 +237,7 @@ async function testBackground() {
             tabsOnRemovedFn(200);
         }
         const res = await bgSend(
-            { command: 'check_downloaded', url: 'https://gemini.google.com/test.png' },
+            { command: 'check_file', name: 'not-a-gemini-file.png' },
             { tab: { id: 100 } }
         );
         assert('background: tab close handling executes cleanly', res.response && res.response.status === 'success');
@@ -508,7 +508,7 @@ async function testContent() {
         // Make button 2 fail all attempts
         let callCount = 0;
         w.chrome.runtime.sendMessage = function (msg, cb) {
-            if (msg.command === 'check_downloaded') {
+            if (msg.command === 'check_file') {
                 setTimeout(() => cb && cb({ status: 'success', found: false }), 0);
                 return;
             }

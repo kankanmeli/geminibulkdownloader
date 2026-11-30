@@ -1,7 +1,7 @@
 # AGENTS.md — Gemini Bulk Image Downloader
 
 Handoff document for any human or AI agent.
-Last updated: 2026-11-24 (v5.1.1).
+Last updated: 2026-11-27 (v5.2.0).
 
 ## 1. Project identity
 - **Name:** Gemini Bulk Image Downloader (Universal) — "Auto-Pilot Pro"
@@ -9,9 +9,10 @@ Last updated: 2026-11-24 (v5.1.1).
 - **Repo:** https://github.com/kankanmeli/geminibulkdownloader
 - **Branch:** `main` (no tags/releases yet)
 - **Owner:** `kankanmeli` (personal GitHub)
-- **Local folder (sole working dir):** `/Users/akankanmeli/Downloads/projects/Gemini Bulk Image downloader/`
-- **Extension unpacked directory:** `/Users/akankanmeli/Downloads/projects/Gemini Bulk Image downloader/extension/` (~86 KB)
-- **Version:** 5.1.1 (manifest + package.json kept in sync via `npm run sync-version`)
+- **Local folder (current, Windows):** `E:\AI Projects\geminibulkdownloader-main\` (not a git checkout). Originally developed on macOS.
+- **Extension unpacked directory:** `E:\AI Projects\geminibulkdownloader-main\extension\` — loaded unpacked in BrowserOS neo.
+- **Version:** 5.2.0 (manifest + package.json kept in sync via `npm run sync-version`)
+- **Node.js is not installed on this machine** — `npm test` has not been run for 5.2.0.
 
 ## 2. What it does
 Bulk-downloads high-resolution images from Google Gemini chats and the "My Stuff" (Images) gallery. Uses the Chrome Debugger API (`Input.dispatchMouseEvent`) to simulate real hardware clicks so browser user-activation restrictions do not block downloads.
@@ -20,9 +21,10 @@ Bulk-downloads high-resolution images from Google Gemini chats and the "My Stuff
 | File | Purpose |
 |---|---|
 | `extension/` | **Standalone unpacked extension folder loaded into Chrome (~86 KB).** |
-| `extension/manifest.json` | MV3 config. Permissions: `activeTab`, `debugger`, `storage`, `downloads`. Content scripts: `utils.js`, `content.js`. Action + icons. |
-| `extension/background.js` | Service worker: debugger attach/click/key (Escape), badge state, `check_downloaded` (chrome.downloads.search), `set_download_prefix` + `onDeterminingFilename` folder organization, open downloads folder, detach, tab cleanup. |
+| `extension/manifest.json` | MV3 config. Permissions: `activeTab`, `debugger`, `storage`, `downloads`. Content scripts: `page-hook.js` (MAIN world, document_start), then `utils.js`, `content.js`. Action + icons. |
+| `extension/background.js` | Service worker: debugger attach/click/key (Escape), badge state, download tracking (noted in `onDeterminingFilename`, credited once per click), `check_file`/`prime_file_check` dedupe, JPG save + exact PNG removal, low-res overwrite, `set_download_prefix` folder organization, open downloads folder, detach, tab cleanup. |
 | `extension/content.js` | UI panel + queue engine: scan, normal queue, gallery queue, selection mode, rich stats, i18n, SPA handling, low-res detection, dedupe, toast, reset. |
+| `extension/page-hook.js` | MAIN-world script (document_start). In JPG mode (`<html data-gbd-format="jpg">`), wraps `fetch`, catches Gemini's final full-res `rd-gg/...=s0-d-I` image response, re-encodes it to JPEG and `postMessage`s it; content.js forwards it as `save_jpg`, background saves it under Gemini's filename and removes the paired `blob:null/` PNG (PNG kept if no JPEG arrives). |
 | `extension/utils.js` | Pure helpers (formatTime, backoffDelay, storageKey, imageKey, pruneKeys, isDownloadLabel, isTerminalState). Loaded before content.js; also Node-requireable. |
 | `extension/icons/` | 16/48/128 PNG icons. |
 | `tests/utils.test.js` | Node unit tests for pure helpers (11 tests). |
@@ -80,8 +82,12 @@ Per-image state is stored on the element:
 - `{ command: "simulate_click", x, y }` → `{ status: "success" | "error", msg? }`
 - `{ command: "simulate_key", key: "Escape" }` → same
 - `{ command: "update_badge", text, color }`
-- `{ command: "check_downloaded", url }` → `{ status: "success", found: boolean }`
-- `{ command: "wait_for_download", since, timeout }` → `{ status: "success", found: boolean, download? }`
+- `{ command: "wait_for_download", since, timeout, waitId? }` → `{ status: "success", found: boolean, download? }` (250 ms grace; each download is credited to one click only)
+- `{ command: "cancel_wait", waitId }` — drop a pending wait (Gemini reported failure, run aborted)
+- `{ command: "check_file", name }` → `{ found }` — `Gemini_Generated_Image_*` file still on disk (real dedupe)
+- `{ command: "expect_overwrite", replaceId }` → `{ armed, name }` — next Gemini file of the same type overwrites that exact earlier (low-res) file
+- `{ command: "save_jpg", dataUrl, replaceId, pngName, overwriteName? }` — save JPEG, remove that verified Gemini PNG
+- `{ command: "prime_file_check" }` → `{ waitedMs }` — trigger Chrome's file-existence re-check, wait for it (≤ 8 s)
 - `{ command: "set_download_prefix", prefix }`
 - `{ command: "open_downloads_folder" }`
 - `{ command: "detach" }`
@@ -99,11 +105,23 @@ Debugger stays attached for the batch; detached on finish/stop/unload or user de
 - Panel strings go through `t(key)` (i18n); selectors must stay locale-independent (`data-test-id`).
 - Version bump: edit `package.json`, run `npm run sync-version`.
 
+## 8b. Gemini behaviour the code relies on (read from Gemini's JS, 2026-11-27)
+- One full-size download at a time; other images' buttons are disabled meanwhile (`geminiBusy`).
+- Result pop-ups (English UI): "Image downloaded", "Downloaded. For higher resolution, try again later." (low-res fallback → Low-res status + retry passes), "Couldn't download image." (fast retry).
+- Saves via a sandboxed iframe → Chrome records `blob:null/…`; filename is `Gemini_Generated_Image_<id>.png`.
+- A save-file-dialog path exists (disabled); `page-hook.js` reports it and the run stops.
+- 2K/4K size menu is gated by server flag 45744110 (off for this account).
+- Hidden/background tabs can't be clicked; the queue waits for `visibilitychange`.
+- While a download runs, Gemini disables *every* download button, including the active one (verified live).
+- Gallery: `/images` now shows Google's sample ideas (gstatic.com cards, filtered out); the user's own images are on `/library`, which does not use `image-card` — the gallery flow needs rebuilding for it.
+- `chrome.downloads` `exists` is stale until a search triggers a re-check; `check_file` searches twice.
+
 ## 9. Known limitations
 - Chrome's "started debugging this browser" banner is expected.
-- Real dedupe via `chrome.downloads.search` is best-effort (blob URLs may not match).
-- Gallery flow depends on `[data-test-id="image-card"]` and modal download buttons.
-- Low-res heuristic uses `img.naturalWidth < 512`; site changes may need tuning.
+- Dedupe trusts Chrome's download records (refreshed at run start); files moved rather than deleted may be re-downloaded.
+- Gallery: Library (`/library`) tiles are found via `button[aria-label^="Preview or open"]`; Library downloads are 1408px JPEGs all named `Gemini_Generated_Image.jpeg` (chat downloads are 2×). Not improved yet; `/images` sample cards (gstatic) are filtered out.
+- Gemini's result messages are matched in English; the low-res size check (< 1.2× preview width) is the fallback.
+- Library/gallery and several failure paths (real "Couldn't download", real low-res message, Skip mid-wait, two-tab guard, Chrome multiple-download block) are untested live.
 - Post-download organization uses `onDeterminingFilename`; Chrome may ignore suggestions in some cases.
 
 ## 10. Git workflow

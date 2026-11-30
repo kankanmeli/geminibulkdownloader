@@ -27,6 +27,8 @@ const attachedTabs = new Set();
 let downloadPrefix = '';
 let downloadPrefixTabId = null;
 let prefixRestored = false;
+let prefixClearTimer = null;
+const PREFIX_CLEAR_DELAY_MS = 8000;
 
 function persistPrefix() {
     try {
@@ -145,8 +147,36 @@ function normalizeStartTime(value) {
     const parsed = Date.parse(value);
     return isFinite(parsed) ? parsed : 0;
 }
+// Downloads Gemini produced (verified by isGeminiDownload). save_jpg may only remove these.
+const geminiDownloadIds = new Set();
+const geminiStartTimes = new Map(); // id -> startTime, for the ambiguity check in saveJpg
+const seenDownloadIds = new Set();
+const AMBIGUOUS_WINDOW_MS = 3000;
+// Another Gemini download, not credited to any click of ours, started within a few
+// seconds of this one: e.g. a manual download in a second Gemini tab. We can't be sure
+// which file is which image, so never delete a PNG in that case.
+function isAmbiguous(id) {
+    const t = geminiStartTimes.get(id);
+    if (t == null) return false;
+    for (const [other, st] of geminiStartTimes) {
+        if (other === id || consumedDownloadIds.has(other) || ownDownloadIds.has(other)) continue;
+        if (Math.abs(st - t) < AMBIGUOUS_WINDOW_MS) return true;
+    }
+    return false;
+}
 function noteDownload(item) {
-    if (!item) return;
+    if (!item || item.id == null) return;
+    // Our own JPEG saves must not satisfy a click's wait (that is Gemini's file's job).
+    if (/^data:image\/jpeg/i.test(item.url || '') || ownDownloadIds.has(item.id)) return;
+    if (seenDownloadIds.has(item.id)) return;
+    seenDownloadIds.add(item.id);
+    if (seenDownloadIds.size > 500) seenDownloadIds.delete(seenDownloadIds.values().next().value);
+    if (isGeminiDownload(item)) {
+        geminiDownloadIds.add(item.id);
+        if (geminiDownloadIds.size > 500) geminiDownloadIds.delete(geminiDownloadIds.values().next().value);
+        geminiStartTimes.set(item.id, normalizeStartTime(item.startTime) || Date.now());
+        if (geminiStartTimes.size > 500) geminiStartTimes.delete(geminiStartTimes.keys().next().value);
+    }
     const entry = {
         id: item.id,
         url: item.url || '',
@@ -164,23 +194,119 @@ function noteDownload(item) {
         clearTimeout(waiter.timer);
         if (waiter.pollTimer) clearInterval(waiter.pollTimer);
         downloadWaiters.splice(i, 1);
-        const idx = recentDownloads.indexOf(entry);
-        if (idx >= 0) recentDownloads.splice(idx, 1);
+        consumeDownload(entry.id);
         waiter.resolve({ status: 'success', found: true, download: entry });
         break;
     }
 }
-if (chrome.downloads && chrome.downloads.onCreated) {
-    chrome.downloads.onCreated.addListener(noteDownload);
+// A download credited to one click must never be credited to another.
+const consumedDownloadIds = new Set();
+function consumeDownload(id) {
+    consumedDownloadIds.add(id);
+    if (consumedDownloadIds.size > 500) consumedDownloadIds.delete(consumedDownloadIds.values().next().value);
+    const idx = recentDownloads.findIndex((e) => e.id === id);
+    if (idx >= 0) recentDownloads.splice(idx, 1);
 }
+// Gemini's blob:null downloads only carry their filename once Chrome determines it,
+// so downloads are noted from onDeterminingFilename (below). onCreated still covers
+// items that already have a filename (e.g. after a service-worker restart).
+if (chrome.downloads && chrome.downloads.onCreated) {
+    chrome.downloads.onCreated.addListener((item) => {
+        if (item && item.filename) noteDownload(item);
+    });
+}
+// Time of the last "file existence" update from Chrome (see prime_file_check).
+let lastExistsChange = 0;
 if (chrome.downloads && chrome.downloads.onChanged) {
     chrome.downloads.onChanged.addListener((delta) => {
         if (!delta || !delta.id) return;
+        if (delta.exists) lastExistsChange = Date.now();
         const entry = recentDownloads.find((e) => e.id === delta.id);
         if (!entry) return;
         if (delta.mime && delta.mime.current) entry.mime = delta.mime.current;
         if (delta.state && delta.state.current) entry.state = delta.state.current;
         if (delta.filename && delta.filename.current) entry.filename = delta.filename.current;
+    });
+}
+
+// --- JPG mode ---
+// Gemini still saves its PNG; page-hook.js hands content.js a JPEG copy of the same
+// full-res image. Once content.js has confirmed which download is that image's PNG,
+// it sends save_jpg with that download's id: we save the JPEG under Gemini's name
+// and remove exactly that PNG. If no JPEG arrives, the PNG simply stays.
+const ownDownloadIds = new Set();
+// onDeterminingFilename would otherwise rename our data: URL saves to "download.jpeg".
+const pendingJpgNames = []; // { name, conflictAction }
+const MAX_JPG_DATA_URL = 80 * 1024 * 1024;
+const GEMINI_NAME_RE = /^Gemini_Generated_Image_[A-Za-z0-9_-]+\.(png|jpe?g)$/i;
+// Low-res retry: the next Gemini download of the same file type replaces that exact
+// earlier low-res file (its real name, including any " (n)" suffix) in place.
+let overwriteTarget = null; // { name, until }
+const OVERWRITE_NAME_RE = /^Gemini_Generated_Image_[A-Za-z0-9_-]+( \(\d+\))?\.(png|jpe?g)$/i;
+function extOf(name) {
+    const m = /\.([a-z0-9]+)$/i.exec(String(name || ''));
+    return m ? m[1].toLowerCase().replace('jpeg', 'jpg') : '';
+}
+
+function isOwnDownload(item) {
+    if (!item) return false;
+    if (ownDownloadIds.has(item.id)) return true;
+    return /^data:image\/jpeg/i.test(item.url || '');
+}
+function removeDownload(id) {
+    try {
+        chrome.downloads.cancel(id, () => {
+            void chrome.runtime.lastError;
+            chrome.downloads.removeFile(id, () => {
+                void chrome.runtime.lastError;
+                chrome.downloads.erase({ id: id }, () => void chrome.runtime.lastError);
+            });
+        });
+    } catch {}
+}
+function jpgNameFrom(pngName) {
+    const base = String(pngName || '')
+        .split(/[\\/]/)
+        .pop()
+        .replace(/\.[a-z0-9]+$/i, '')
+        .replace(/ \(\d+\)$/, '')
+        .trim();
+    return (/^Gemini_Generated_Image_[A-Za-z0-9_-]+$/.test(base) ? base : 'Gemini_Generated_Image_' + Date.now()) + '.jpg';
+}
+function saveJpg(dataUrl, replaceId, pngName, overwriteName) {
+    const overwrite = OVERWRITE_NAME_RE.test(String(overwriteName || '')) && extOf(overwriteName) === 'jpg';
+    const filename = sanitizeFilename(overwrite ? overwriteName : jpgNameFrom(pngName), 'image.jpg', 100);
+    const conflictAction = overwrite ? 'overwrite' : 'uniquify';
+    pendingJpgNames.push({ name: filename, conflictAction: conflictAction });
+    return new Promise((resolve) => {
+        try {
+            chrome.downloads.download({ url: dataUrl, filename: filename, conflictAction: conflictAction }, (id) => {
+                if (chrome.runtime.lastError || id == null) {
+                    // Drop the queued name so it can't rename an unrelated later save.
+                    const i = pendingJpgNames.findIndex((p) => p.name === filename);
+                    if (i >= 0) pendingJpgNames.splice(i, 1);
+                    resolve({ status: 'error', msg: (chrome.runtime.lastError || {}).message || 'download failed' });
+                    return;
+                }
+                ownDownloadIds.add(id);
+                if (ownDownloadIds.size > 500) ownDownloadIds.delete(ownDownloadIds.values().next().value);
+                const ambiguous = replaceId != null && isAmbiguous(replaceId);
+                const canRemove = replaceId != null && geminiDownloadIds.has(replaceId) && !ambiguous;
+                if (canRemove) {
+                    geminiDownloadIds.delete(replaceId);
+                    removeDownload(replaceId);
+                }
+                resolve({
+                    status: 'success',
+                    id: id,
+                    filename: filename,
+                    replacedPng: canRemove,
+                    ambiguous: ambiguous
+                });
+            });
+        } catch (e) {
+            resolve({ status: 'error', msg: e && e.message ? e.message : 'download failed' });
+        }
     });
 }
 
@@ -396,22 +522,80 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         return false;
     }
 
-    if (request.command === 'check_downloaded') {
-        const url = request.url;
-        // Verify URL is a legitimate Gemini/Google download to prevent cross-origin history disclosure
-        if (!url || !chrome.downloads || !isGeminiUrl(url)) {
+    // Real dedupe: does a Gemini-named file we saved earlier still exist on disk?
+    // Only Gemini_Generated_Image_* names are accepted, so this can't probe other history.
+    if (request.command === 'check_file') {
+        const name = String(request.name || '');
+        if (!GEMINI_NAME_RE.test(name) || !chrome.downloads) {
             safeSendResponse(sendResponse, { status: 'success', found: false });
             return false;
         }
+        // Answers are only fresh after prime_file_check (sent once at run start).
+        const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         try {
-            chrome.downloads.search({ url: url }, (items) => {
-                const found = !!(
-                    items && items.some((item) => item && (item.state === 'complete' || item.state === 'in_progress'))
-                );
+            chrome.downloads.search({ filenameRegex: '(^|[\\\\/])' + esc + '$', state: 'complete' }, (items) => {
+                const found = !chrome.runtime.lastError && !!(items && items.some((i) => i && i.exists === true));
                 safeSendResponse(sendResponse, { status: 'success', found: found });
             });
         } catch {
             safeSendResponse(sendResponse, { status: 'success', found: false });
+        }
+        return true;
+    }
+
+    // Chrome doesn't watch for files deleted outside it. A search *triggers* a re-check
+    // of every matching file, which completes seconds later (seen: ~5 s) and fires
+    // onChanged {exists}. Trigger it for all Gemini files, then wait until the updates
+    // settle (or 8 s), so the check_file answers that follow are fresh.
+    if (request.command === 'prime_file_check') {
+        const start = Date.now();
+        try {
+            chrome.downloads.search({ filenameRegex: 'Gemini_Generated_Image_', limit: 0 }, () => {
+                void chrome.runtime.lastError;
+                const iv = setInterval(() => {
+                    const now = Date.now();
+                    const settled = lastExistsChange > start && now - lastExistsChange > 1000;
+                    if (settled || now - start > 8000) {
+                        clearInterval(iv);
+                        safeSendResponse(sendResponse, { status: 'success', waitedMs: now - start });
+                    }
+                }, 250);
+            });
+        } catch {
+            safeSendResponse(sendResponse, { status: 'success' });
+        }
+        return true;
+    }
+
+    if (request.command === 'cancel_wait') {
+        const id = request.waitId;
+        for (let i = downloadWaiters.length - 1; i >= 0; i--) {
+            if (id != null && downloadWaiters[i].waitId === id) {
+                const w = downloadWaiters.splice(i, 1)[0];
+                w.resolve({ status: 'success', found: false, cancelled: true });
+            }
+        }
+        safeSendResponse(sendResponse, { status: 'success' });
+        return false;
+    }
+
+    if (request.command === 'expect_overwrite') {
+        const id = Number.isInteger(request.replaceId) ? request.replaceId : null;
+        overwriteTarget = null;
+        // Only files this extension saved or verified as Gemini's may be overwritten.
+        if (id == null || !(geminiDownloadIds.has(id) || ownDownloadIds.has(id)) || !chrome.downloads) {
+            safeSendResponse(sendResponse, { status: 'success', armed: false });
+            return false;
+        }
+        try {
+            chrome.downloads.search({ id: id }, (items) => {
+                const it = !chrome.runtime.lastError && items && items[0];
+                const name = it && it.exists !== false ? String(it.filename || '').split(/[\\/]/).pop() : '';
+                if (OVERWRITE_NAME_RE.test(name)) overwriteTarget = { name: name, until: Date.now() + 120000 };
+                safeSendResponse(sendResponse, { status: 'success', armed: !!overwriteTarget, name: name });
+            });
+        } catch {
+            safeSendResponse(sendResponse, { status: 'success', armed: false });
         }
         return true;
     }
@@ -424,20 +608,25 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             safeSendResponse(oldest.resolve, { status: 'error', msg: 'Queue capacity exceeded' });
         }
         const since = Number(request.since) || 0;
-        const GRACE_MS = 1500;
+        // Same machine clock on both sides; a small margin only. A wide window let a
+        // late download from the previous image be credited to the next one.
+        const GRACE_MS = 250;
         const match = (entry) => {
             if (!entry || entry.startTime < since - GRACE_MS) return false;
-            return isGeminiDownload(entry);
+            if (consumedDownloadIds.has(entry.id)) return false;
+            return isGeminiDownload(entry) && !isOwnDownload(entry);
         };
         const existingIdx = recentDownloads.findIndex(match);
         if (existingIdx >= 0) {
             const existing = recentDownloads.splice(existingIdx, 1)[0];
+            consumeDownload(existing.id);
             safeSendResponse(sendResponse, { status: 'success', found: true, download: existing });
             return false;
         }
         let settled = false;
         const waiter = {
             tabId: tabId,
+            waitId: request.waitId != null ? String(request.waitId) : null,
             match: match,
             resolve: (result) => {
                 if (settled) return;
@@ -458,14 +647,16 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                             item &&
                             (item.state === 'in_progress' || item.state === 'complete') &&
                             isGeminiDownload(item) &&
+                            !isOwnDownload(item) &&
+                            !consumedDownloadIds.has(item.id) &&
                             normalizeStartTime(item.startTime) >= since - GRACE_MS
                     );
                     if (found) {
                         clearWaiter(waiter);
                         const idx = downloadWaiters.indexOf(waiter);
                         if (idx >= 0) downloadWaiters.splice(idx, 1);
-                        const rIdx = recentDownloads.indexOf(found);
-                        if (rIdx >= 0) recentDownloads.splice(rIdx, 1);
+                        consumeDownload(found.id);
+                        geminiDownloadIds.add(found.id);
                         waiter.resolve({
                             status: 'success',
                             found: true,
@@ -505,11 +696,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                                     item &&
                                     (item.state === 'in_progress' || item.state === 'complete') &&
                                     isGeminiDownload(item) &&
+                                    !isOwnDownload(item) &&
+                                    !consumedDownloadIds.has(item.id) &&
                                     normalizeStartTime(item.startTime) >= since - GRACE_MS
                             );
                         if (found) {
-                            const rIdx = recentDownloads.indexOf(found);
-                            if (rIdx >= 0) recentDownloads.splice(rIdx, 1);
+                            consumeDownload(found.id);
+                            geminiDownloadIds.add(found.id);
                             waiter.resolve({
                                 status: 'success',
                                 found: true,
@@ -538,9 +731,20 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
     if (request.command === 'set_download_prefix') {
         const tabId = sender && sender.tab ? sender.tab.id : null;
-        if (downloadPrefix && downloadPrefixTabId != null && tabId != null && downloadPrefixTabId !== tabId) {
+        // A finished run's prefix lingers for PREFIX_CLEAR_DELAY_MS; that is not "busy".
+        if (
+            downloadPrefix &&
+            downloadPrefixTabId != null &&
+            tabId != null &&
+            downloadPrefixTabId !== tabId &&
+            !prefixClearTimer
+        ) {
             safeSendResponse(sendResponse, { status: 'busy', msg: 'Another Gemini run is active' });
             return false;
+        }
+        if (prefixClearTimer) {
+            clearTimeout(prefixClearTimer);
+            prefixClearTimer = null;
         }
         downloadPrefix = sanitizePrefix(request.prefix || '', '', 64);
         downloadPrefixTabId = tabId;
@@ -548,6 +752,27 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         persistPrefix();
         safeSendResponse(sendResponse, { status: 'success' });
         return false;
+    }
+
+    if (request.command === 'save_jpg') {
+        if (!isValidSender(sender)) {
+            safeSendResponse(sendResponse, { status: 'error', msg: 'Unauthorized sender' });
+            return false;
+        }
+        const dataUrl = request.dataUrl;
+        if (
+            typeof dataUrl !== 'string' ||
+            dataUrl.length > MAX_JPG_DATA_URL ||
+            !/^data:image\/jpeg;base64,/i.test(dataUrl)
+        ) {
+            safeSendResponse(sendResponse, { status: 'error', msg: 'Invalid image data' });
+            return false;
+        }
+        const replaceId = Number.isInteger(request.replaceId) ? request.replaceId : null;
+        saveJpg(dataUrl, replaceId, request.pngName, request.overwriteName).then((res) =>
+            safeSendResponse(sendResponse, res)
+        );
+        return true;
     }
 
     if (request.command === 'open_downloads_folder') {
@@ -564,12 +789,20 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         const tabId = sender && sender.tab ? sender.tab.id : null;
         if (tabId != null) {
             try {
-                chrome.debugger.detach({ tabId: tabId });
+                // Callback form: without it, detaching an already-detached tab is an
+                // uncaught promise rejection.
+                chrome.debugger.detach({ tabId: tabId }, () => void chrome.runtime.lastError);
             } catch {}
             attachedTabs.delete(tabId);
             persistAttachedTabs();
-            clearPrefixForTab(tabId);
             clearWaitersForTab(tabId);
+            // The last download may still be awaiting onDeterminingFilename; keep the
+            // folder prefix briefly so it lands in the run's folder too.
+            if (prefixClearTimer) clearTimeout(prefixClearTimer);
+            prefixClearTimer = setTimeout(() => {
+                prefixClearTimer = null;
+                clearPrefixForTab(tabId);
+            }, PREFIX_CLEAR_DELAY_MS);
         }
         safeSendResponse(sendResponse, { status: 'success' });
         return false;
@@ -582,18 +815,36 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 // Organize completed downloads into a per-conversation subfolder.
 // Only touch downloads referred or served by Gemini; never move unrelated browser downloads.
 function applyDownloadSuggestion(prefix, item, suggest) {
-    const fromGemini = isGeminiDownload(item);
-    const name = sanitizeFilename((item && item.filename) || 'image.png', 'image.png', 100);
+    const own = item && /^data:image\/jpeg/i.test(item.url || '') ? pendingJpgNames.shift() : null;
+    const fromGemini = !!own || (isGeminiDownload(item) && !isOwnDownload(item));
+    let name = sanitizeFilename((own && own.name) || (item && item.filename) || 'image.png', 'image.png', 100);
+    let conflictAction = own ? own.conflictAction : 'uniquify';
+    if (
+        !own &&
+        fromGemini &&
+        overwriteTarget &&
+        overwriteTarget.until > Date.now() &&
+        extOf(item && item.filename) === extOf(overwriteTarget.name)
+    ) {
+        name = overwriteTarget.name;
+        conflictAction = 'overwrite';
+        overwriteTarget = null;
+    }
     const cleanPrefix = sanitizePrefix(prefix || '', '', 64);
     if (!cleanPrefix || !fromGemini) {
-        suggest();
+        if (own) suggest({ filename: name, conflictAction: conflictAction });
+        else suggest();
         return;
     }
-    suggest({ filename: cleanPrefix + '/' + name, conflictAction: 'uniquify' });
+    suggest({ filename: cleanPrefix + '/' + name, conflictAction: conflictAction });
 }
 
 if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
     chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+        // First point where Gemini's blob:null download carries its suggested filename.
+        try {
+            noteDownload(item);
+        } catch {}
         if (downloadPrefix) {
             applyDownloadSuggestion(downloadPrefix, item, suggest);
             return false;
