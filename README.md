@@ -1,4 +1,4 @@
-# Gemini Bulk Image Downloader (Auto-Pilot Pro) — v5.2.0
+# Gemini Bulk Image Downloader (Auto-Pilot Pro) — v5.3.0
 
 A Chrome extension (Manifest V3) that downloads every generated image in a Google Gemini chat at full resolution, one after another, without you clicking each download button.
 
@@ -19,6 +19,7 @@ It clicks Gemini's own **"Download full size"** button for each image, so you ge
 - **Resumes:** progress is saved per chat, so a stopped or interrupted run continues where it left off.
 - **Controls:** Pause/Resume, Skip (also works while waiting on a download), Force DL (stop waiting for the download button to become ready and click now), Stop, Retry Failed, Retry Low-res.
 - **Select mode:** click images to pick them, then **Download Selected**.
+- **Update notice:** when you open the panel (at most every 12 hours) it checks this repository for a newer version and shows "Update available" with a link. **Check for updates** checks now.
 - **Status labels** on each image (Pending, Downloading, Low-res, Done, Skipped, Failed) and a toolbar badge (remaining count, `II` paused, `OK` done, `!` problem).
 
 ## Install
@@ -28,7 +29,7 @@ It clicks Gemini's own **"Download full size"** button for each image, so you ge
 3. Turn on **Developer mode** (top right).
 4. Click **Load unpacked** and choose the `extension` folder inside the project (about 150 KB).
 
-After updating the files, click the extension's **reload** button on `chrome://extensions` and refresh the Gemini tab.
+To update: download the new version, replace the folder's files, then click the extension's **reload** button on `chrome://extensions` and refresh the Gemini tab.
 
 ## Use
 
@@ -60,6 +61,7 @@ After updating the files, click the extension's **reload** button on `chrome://e
 | `downloads` | Confirm each download started, put files in the chat's folder, check whether a saved file still exists, save JPG copies, open the downloads folder. Only files named `Gemini_Generated_Image_*` are looked up or changed. |
 | `storage` | Remember run progress, saved filenames and the PNG/JPG setting. |
 | `activeTab`, host access to `https://gemini.google.com/*` | Run only on Gemini. |
+| Read access to `raw.githubusercontent.com/kankanmeli/geminibulkdownloader/*` | Update check: reads the version number in this repository's `extension/manifest.json`. Nothing is sent except the request itself. |
 
 A small script (`page-hook.js`) runs inside the Gemini page. It only watches Gemini's own full-size image request during a run, to report the image's size and, in JPG mode, make the JPG copy. It passes Gemini's response through unchanged.
 

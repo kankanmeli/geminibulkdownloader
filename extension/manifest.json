@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Gemini Bulk Image Downloader (Universal)",
-  "version": "5.2.0",
+  "version": "5.3.0",
   "description": "Bulk download from Chat and My Stuff using Debugger API.",
   "permissions": [
     "activeTab",
@@ -10,7 +10,8 @@
     "downloads"
   ],
   "host_permissions": [
-    "https://gemini.google.com/*"
+    "https://gemini.google.com/*",
+    "https://raw.githubusercontent.com/kankanmeli/geminibulkdownloader/*"
   ],
   "action": {
     "default_title": "Gemini Bulk Image Downloader",

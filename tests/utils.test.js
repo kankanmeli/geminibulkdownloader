@@ -47,6 +47,15 @@ test('isDownloadLabel', () => {
     assert.strictEqual(U.isDownloadLabel({ aria: 'Share image' }), false);
 });
 
+test('compareVersions', () => {
+    assert.strictEqual(U.compareVersions('5.3.0', '5.2.0'), 1);
+    assert.strictEqual(U.compareVersions('5.2.0', '5.2.0'), 0);
+    assert.strictEqual(U.compareVersions('5.9.1', '5.10.0'), -1);
+    assert.strictEqual(U.compareVersions('6', '5.99.99'), 1);
+    assert.strictEqual(U.compareVersions('5.2', '5.2.0'), 0);
+    assert.strictEqual(U.compareVersions('', '0.0.1'), -1);
+});
+
 test('isTerminalState', () => {
     assert.strictEqual(U.isTerminalState({ done: true }), true);
     assert.strictEqual(U.isTerminalState({ skipped: true }), true);

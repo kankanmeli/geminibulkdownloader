@@ -1,7 +1,7 @@
 # AGENTS.md — Gemini Bulk Image Downloader
 
 Handoff document for any human or AI agent.
-Last updated: 2026-11-27 (v5.2.0).
+Last updated: 2026-12-01 (v5.3.0).
 
 ## 1. Project identity
 - **Name:** Gemini Bulk Image Downloader (Universal) — "Auto-Pilot Pro"
@@ -11,7 +11,7 @@ Last updated: 2026-11-27 (v5.2.0).
 - **Owner:** `kankanmeli` (personal GitHub)
 - **Local folder (current, Windows):** `E:\AI Projects\geminibulkdownloader-main\` (not a git checkout). Originally developed on macOS.
 - **Extension unpacked directory:** `E:\AI Projects\geminibulkdownloader-main\extension\` — loaded unpacked in BrowserOS neo.
-- **Version:** 5.2.0 (manifest + package.json kept in sync via `npm run sync-version`)
+- **Version:** 5.3.0 (manifest + package.json kept in sync via `npm run sync-version`)
 - **Node.js 26 is installed** (Windows). `npm test` (147 tests), lint and typecheck pass for 5.2.0; CI runs on Node 24 (jsdom needs Node ≥ 22.15).
 - **Pushing:** this folder is not a git checkout. Clone the repo elsewhere, mirror the files in (excluding `.git`, `node_modules`), commit, push. Git and GitHub CLI are installed; `gh` is signed in as `kankanmeli`.
 
@@ -90,6 +90,7 @@ Per-image state is stored on the element:
 - `{ command: "save_jpg", dataUrl, replaceId, pngName, overwriteName? }` — save JPEG, remove that verified Gemini PNG
 - `{ command: "prime_file_check" }` → `{ waitedMs }` — trigger Chrome's file-existence re-check, wait for it (≤ 8 s)
 - `{ command: "set_download_prefix", prefix }`
+- `{ command: "check_update", force? }` → `{ current, latest, newer, url, checkedAt, error }` — compares with GitHub main manifest (cached 12 h in `chrome.storage.local` key `gbdUpdateCheck`)
 - `{ command: "open_downloads_folder" }`
 - `{ command: "detach" }`
 

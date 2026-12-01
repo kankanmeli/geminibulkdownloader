@@ -1,5 +1,5 @@
 // @ts-nocheck
-// Gemini Bulk Downloader - Content Script (v5.2.0)
+// Gemini Bulk Downloader - Content Script (v5.3.0)
 
 (function () {
     if (typeof window.__geminiBulkCleanup === 'function') {
@@ -74,6 +74,11 @@
             formatPng: 'Format: PNG',
             formatJpg: 'Format: JPG',
             retryLowRes: 'Retry Low-res',
+            checkUpdates: 'Check for updates',
+            checkingUpdates: 'Checking GitHub...',
+            upToDate: 'Up to date.',
+            updateFailed: "Couldn't reach GitHub.",
+            updateAvailable: 'Update available: v{latest} (you have v{current})',
             chromeBlocked:
                 'Chrome is blocking further downloads from Gemini. Click the download icon in the address bar, choose "Always allow", then press Start again.',
             tabHidden:'Waiting: keep the Gemini tab visible (background tabs cannot be clicked).',
@@ -667,7 +672,11 @@
     header.style.justifyContent = 'space-between';
     header.style.alignItems = 'center';
     const title = document.createElement('div');
-    title.innerText = `${t('title')} v5.2.0`;
+    let extVersion = '';
+    try {
+        extVersion = chrome.runtime.getManifest().version;
+    } catch {}
+    title.innerText = `${t('title')} v${extVersion}`;
     title.style.fontWeight = 'bold';
     const closeBtn = document.createElement('div');
     closeBtn.innerText = '✕';
@@ -681,6 +690,50 @@
     header.appendChild(title);
     header.appendChild(closeBtn);
     panel.appendChild(header);
+
+    // Update notice: unpacked installs don't auto-update, so we compare with GitHub.
+    const updateLine = document.createElement('div');
+    updateLine.style.cssText = 'font-size: 11px; color: #9CA3AF; display: flex; gap: 8px; align-items: center;';
+    const updateText = document.createElement('span');
+    const updateCheck = document.createElement('a');
+    updateCheck.href = '#';
+    updateCheck.innerText = t('checkUpdates');
+    updateCheck.style.cssText = 'color: #60A5FA; cursor: pointer; text-decoration: underline;';
+    updateLine.appendChild(updateText);
+    updateLine.appendChild(updateCheck);
+    panel.appendChild(updateLine);
+    let updateUrl = '';
+    function showUpdate(res, manual) {
+        if (!res || res.status !== 'success') {
+            if (manual) updateText.innerText = t('updateFailed');
+            return;
+        }
+        updateUrl = res.url || '';
+        if (res.newer) {
+            updateText.replaceChildren();
+            const a = document.createElement('a');
+            a.href = updateUrl;
+            a.target = '_blank';
+            a.rel = 'noopener';
+            a.innerText = t('updateAvailable').replace('{latest}', res.latest).replace('{current}', res.current);
+            a.style.cssText = 'color: #FBBF24; font-weight: 600;';
+            updateText.appendChild(a);
+            if (manual || !updateLine.dataset.announced) log(a.innerText + ' ' + updateUrl);
+            updateLine.dataset.announced = '1';
+        } else if (res.error && manual) {
+            updateText.innerText = t('updateFailed');
+        } else if (manual || res.latest) {
+            updateText.innerText = t('upToDate');
+        }
+    }
+    function checkUpdate(manual) {
+        if (manual) updateText.innerText = t('checkingUpdates');
+        sendMessagePromise({ command: 'check_update', force: !!manual }).then((res) => showUpdate(res, manual));
+    }
+    updateCheck.onclick = (e) => {
+        e.preventDefault();
+        checkUpdate(true);
+    };
 
     const statusText = document.createElement('div');
     statusText.innerText = t('ready');
@@ -858,6 +911,7 @@
     mainBtn.onclick = () => {
         mainBtn.style.display = 'none';
         panel.style.display = 'flex';
+        checkUpdate(false); // cached for 12 h in the background
     };
 
     // --- HELPERS ---

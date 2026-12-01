@@ -116,6 +116,24 @@
      * @param {{done?: boolean, skipped?: boolean, failed?: boolean}} state
      * @returns {boolean}
      */
+    /**
+     * Compare dotted versions ("5.10.0" vs "5.9.1"). Non-numeric parts count as 0.
+     * @param {string} a
+     * @param {string} b
+     * @returns {number} 1 if a > b, -1 if a < b, 0 if equal
+     */
+    ns.compareVersions = function (a, b) {
+        const pa = String(a || '').split('.');
+        const pb = String(b || '').split('.');
+        const n = Math.max(pa.length, pb.length);
+        for (let i = 0; i < n; i++) {
+            const x = parseInt(pa[i], 10) || 0;
+            const y = parseInt(pb[i], 10) || 0;
+            if (x !== y) return x > y ? 1 : -1;
+        }
+        return 0;
+    };
+
     ns.isTerminalState = function (state) {
         return !!(state && (state.done || state.skipped || state.failed));
     };

@@ -1,7 +1,7 @@
 // Handles low-level click simulation via Chrome Debugger API,
 // badge state, real dedupe, download organization, and folder open.
 
-/* global importScripts */
+/* global importScripts, fetch, AbortController */
 let U = typeof GeminiBulkUtils !== 'undefined' ? GeminiBulkUtils : null;
 if (!U && typeof require !== 'undefined') {
     try {
@@ -308,6 +308,74 @@ function saveJpg(dataUrl, replaceId, pngName, overwriteName) {
             resolve({ status: 'error', msg: e && e.message ? e.message : 'download failed' });
         }
     });
+}
+
+// --- Update check ---
+const UPDATE_MANIFEST_URL =
+    'https://raw.githubusercontent.com/kankanmeli/geminibulkdownloader/main/extension/manifest.json';
+const UPDATE_PAGE_URL = 'https://github.com/kankanmeli/geminibulkdownloader';
+const UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
+const UPDATE_KEY = 'gbdUpdateCheck';
+const compareVersions = (a, b) =>
+    U && U.compareVersions ? U.compareVersions(a, b) : String(a).localeCompare(String(b), undefined, { numeric: true });
+
+function currentVersion() {
+    try {
+        return chrome.runtime.getManifest().version;
+    } catch {
+        return '0';
+    }
+}
+function storageGet(key) {
+    return new Promise((resolve) => {
+        try {
+            chrome.storage.local.get(key, (res) => resolve((!chrome.runtime.lastError && res && res[key]) || null));
+        } catch {
+            resolve(null);
+        }
+    });
+}
+function updateResult(latest, checkedAt, error) {
+    const current = currentVersion();
+    return {
+        status: 'success',
+        current: current,
+        latest: latest || null,
+        newer: !!latest && compareVersions(latest, current) > 0,
+        checkedAt: checkedAt || 0,
+        url: UPDATE_PAGE_URL,
+        error: error || null
+    };
+}
+async function checkForUpdate(force) {
+    const cached = await storageGet(UPDATE_KEY);
+    if (!force && cached && Date.now() - cached.checkedAt < UPDATE_CHECK_INTERVAL_MS) {
+        return updateResult(cached.latest, cached.checkedAt);
+    }
+    if (typeof fetch !== 'function') return updateResult(cached && cached.latest, cached && cached.checkedAt, 'offline');
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
+    try {
+        const resp = await fetch(UPDATE_MANIFEST_URL, {
+            cache: 'no-store',
+            credentials: 'omit',
+            signal: ctrl ? ctrl.signal : undefined
+        });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const json = await resp.json();
+        const latest = String((json && json.version) || '');
+        if (!/^\d+(\.\d+){0,3}$/.test(latest)) throw new Error('no version');
+        const record = { latest: latest, checkedAt: Date.now() };
+        try {
+            chrome.storage.local.set({ [UPDATE_KEY]: record }, () => void chrome.runtime.lastError);
+        } catch {}
+        return updateResult(record.latest, record.checkedAt);
+    } catch (e) {
+        // Keep the last known answer; report the error so the panel can say so on a manual check.
+        return updateResult(cached && cached.latest, cached && cached.checkedAt, (e && e.message) || 'failed');
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
 }
 
 function isValidSender(sender) {
@@ -772,6 +840,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         saveJpg(dataUrl, replaceId, request.pngName, request.overwriteName).then((res) =>
             safeSendResponse(sendResponse, res)
         );
+        return true;
+    }
+
+    // Update check: unpacked extensions don't auto-update, so compare our version with
+    // the manifest on GitHub's main branch. Cached for 12 h unless forced.
+    if (request.command === 'check_update') {
+        checkForUpdate(!!request.force).then((res) => safeSendResponse(sendResponse, res));
         return true;
     }
 

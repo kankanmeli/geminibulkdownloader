@@ -1,5 +1,10 @@
 # Changelog
 
+## 5.3.0 (2026-12-01)
+- **Update check:** opening the panel compares this version with `extension/manifest.json` on GitHub (`main`), at most every 12 hours; a newer version shows "Update available: vX (you have vY)" linking to the repo. "Check for updates" forces a check. Unpacked installs can't auto-update, so updating is still manual.
+- Panel title reads the version from the manifest.
+- New permission: read access to `raw.githubusercontent.com/kankanmeli/geminibulkdownloader/*` only.
+
 ## 5.2.0 (2026-11-27)
 Verified live on Windows / BrowserOS against Gemini's current page and JavaScript.
 - **Download detection fixed (main bug):** Gemini saves through a sandboxed iframe, so Chrome records downloads as `blob:null/…`; these were all rejected, so the queue stalled after image 1. Now accepted only with Gemini's filename (`Gemini_Generated_Image_<id>`).
