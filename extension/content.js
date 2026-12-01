@@ -1,5 +1,5 @@
 // @ts-nocheck
-// Gemini Bulk Downloader - Content Script (v5.3.0)
+// Gemini Bulk Downloader - Content Script (v5.3.2)
 
 (function () {
     if (typeof window.__geminiBulkCleanup === 'function') {

@@ -118,6 +118,7 @@ function clearPrefixForTab(tabId) {
     downloadPrefix = '';
     downloadPrefixTabId = null;
     persistPrefix();
+    maybeDisableFilenameHook();
 }
 
 // Track downloads so a successful debugger click can be verified as a real download.
@@ -166,8 +167,9 @@ function isAmbiguous(id) {
 }
 function noteDownload(item) {
     if (!item || item.id == null) return;
-    // Our own JPEG saves must not satisfy a click's wait (that is Gemini's file's job).
-    if (/^data:image\/jpeg/i.test(item.url || '') || ownDownloadIds.has(item.id)) return;
+    // Our own JPEG saves must not satisfy a click's wait (that is Gemini's file's job),
+    // and downloads started by other extensions are none of our business.
+    if (isOwnDownload(item) || isForeignExtensionDownload(item)) return;
     if (seenDownloadIds.has(item.id)) return;
     seenDownloadIds.add(item.id);
     if (seenDownloadIds.size > 500) seenDownloadIds.delete(seenDownloadIds.values().next().value);
@@ -235,8 +237,27 @@ if (chrome.downloads && chrome.downloads.onChanged) {
 // it sends save_jpg with that download's id: we save the JPEG under Gemini's name
 // and remove exactly that PNG. If no JPEG arrives, the PNG simply stays.
 const ownDownloadIds = new Set();
-// onDeterminingFilename would otherwise rename our data: URL saves to "download.jpeg".
-const pendingJpgNames = []; // { name, conflictAction }
+// Names for our own JPEG saves, applied in onDeterminingFilename. Keyed by download id
+// once chrome.downloads.download() reports it, and by the exact data URL until then
+// (the filename event can fire before the download() callback). Never a shared queue:
+// a download from anything else must not be able to take one of these names.
+const pendingOwnById = new Map(); // id -> { name, conflictAction, url }
+const pendingOwnByUrl = new Map(); // dataUrl -> same entry
+function takePendingOwnName(item) {
+    if (!item) return null;
+    let p = item.id != null ? pendingOwnById.get(item.id) : null;
+    if (p) {
+        pendingOwnById.delete(item.id);
+        pendingOwnByUrl.delete(p.url);
+        return p;
+    }
+    p = item.url ? pendingOwnByUrl.get(item.url) : null;
+    if (p) pendingOwnByUrl.delete(item.url);
+    return p || null;
+}
+function trimPending(map) {
+    while (map.size > 50) map.delete(map.keys().next().value);
+}
 const MAX_JPG_DATA_URL = 80 * 1024 * 1024;
 const GEMINI_NAME_RE = /^Gemini_Generated_Image_[A-Za-z0-9_-]+\.(png|jpe?g)$/i;
 // Low-res retry: the next Gemini download of the same file type replaces that exact
@@ -248,10 +269,25 @@ function extOf(name) {
     return m ? m[1].toLowerCase().replace('jpeg', 'jpg') : '';
 }
 
+function selfId() {
+    try {
+        return chrome.runtime && chrome.runtime.id;
+    } catch {
+        return null;
+    }
+}
+// Started by this extension (our JPEG saves). Decided by id, never by URL scheme:
+// other extensions save data:image/jpeg URLs too.
 function isOwnDownload(item) {
     if (!item) return false;
-    if (ownDownloadIds.has(item.id)) return true;
-    return /^data:image\/jpeg/i.test(item.url || '');
+    if (item.id != null && ownDownloadIds.has(item.id)) return true;
+    const me = selfId();
+    return !!me && item.byExtensionId === me;
+}
+// Started by a different extension: never rename, delay or track it.
+function isForeignExtensionDownload(item) {
+    if (!item || !item.byExtensionId) return false;
+    return item.byExtensionId !== selfId();
 }
 function removeDownload(id) {
     try {
@@ -277,16 +313,24 @@ function saveJpg(dataUrl, replaceId, pngName, overwriteName) {
     const overwrite = OVERWRITE_NAME_RE.test(String(overwriteName || '')) && extOf(overwriteName) === 'jpg';
     const filename = sanitizeFilename(overwrite ? overwriteName : jpgNameFrom(pngName), 'image.jpg', 100);
     const conflictAction = overwrite ? 'overwrite' : 'uniquify';
-    pendingJpgNames.push({ name: filename, conflictAction: conflictAction });
+    const pending = { name: filename, conflictAction: conflictAction, url: dataUrl, at: Date.now() };
+    pendingOwnByUrl.set(dataUrl, pending);
+    trimPending(pendingOwnByUrl);
+    enableFilenameHook();
     return new Promise((resolve) => {
         try {
             chrome.downloads.download({ url: dataUrl, filename: filename, conflictAction: conflictAction }, (id) => {
                 if (chrome.runtime.lastError || id == null) {
-                    // Drop the queued name so it can't rename an unrelated later save.
-                    const i = pendingJpgNames.findIndex((p) => p.name === filename);
-                    if (i >= 0) pendingJpgNames.splice(i, 1);
+                    pendingOwnByUrl.delete(dataUrl);
+                    maybeDisableFilenameHook();
                     resolve({ status: 'error', msg: (chrome.runtime.lastError || {}).message || 'download failed' });
                     return;
+                }
+                // Still unclaimed (filename event not fired yet): key it by id from now on.
+                if (pendingOwnByUrl.get(dataUrl) === pending) {
+                    pendingOwnByUrl.delete(dataUrl);
+                    pendingOwnById.set(id, pending);
+                    trimPending(pendingOwnById);
                 }
                 ownDownloadIds.add(id);
                 if (ownDownloadIds.size > 500) ownDownloadIds.delete(ownDownloadIds.values().next().value);
@@ -818,6 +862,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         downloadPrefixTabId = tabId;
         prefixRestored = true;
         persistPrefix();
+        if (downloadPrefix) enableFilenameHook();
+        else maybeDisableFilenameHook();
         safeSendResponse(sendResponse, { status: 'success' });
         return false;
     }
@@ -890,7 +936,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 // Organize completed downloads into a per-conversation subfolder.
 // Only touch downloads referred or served by Gemini; never move unrelated browser downloads.
 function applyDownloadSuggestion(prefix, item, suggest) {
-    const own = item && /^data:image\/jpeg/i.test(item.url || '') ? pendingJpgNames.shift() : null;
+    const own = isOwnDownload(item) ? takePendingOwnName(item) : null;
+    if (own) setTimeout(maybeDisableFilenameHook, 0);
     const fromGemini = !!own || (isGeminiDownload(item) && !isOwnDownload(item));
     let name = sanitizeFilename((own && own.name) || (item && item.filename) || 'image.png', 'image.png', 100);
     let conflictAction = own ? own.conflictAction : 'uniquify';
@@ -914,33 +961,89 @@ function applyDownloadSuggestion(prefix, item, suggest) {
     suggest({ filename: cleanPrefix + '/' + name, conflictAction: conflictAction });
 }
 
-if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
-    chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
-        // First point where Gemini's blob:null download carries its suggested filename.
-        try {
-            noteDownload(item);
-        } catch {}
-        if (downloadPrefix) {
-            applyDownloadSuggestion(downloadPrefix, item, suggest);
-            return false;
-        }
-        if (chrome.storage && chrome.storage.session) {
-            try {
-                chrome.storage.session.get(['geminiDownloadPrefix'], (res) => {
-                    const prefix = (res && res.geminiDownloadPrefix) || downloadPrefix || '';
-                    if (prefix && !downloadPrefix) downloadPrefix = prefix;
-                    applyDownloadSuggestion(prefix, item, suggest);
-                });
-                return true;
-            } catch {
-                suggest();
-                return false;
-            }
-        }
+function onDeterminingFilenameHandler(item, suggest) {
+    // Another extension's download: no opinion, answered synchronously. (Merely being
+    // registered can still cost that extension its filename in some Chromium builds,
+    // which is why this listener is only registered during our own runs; see
+    // enableFilenameHook.)
+    if (!item || isForeignExtensionDownload(item)) {
         suggest();
         return false;
-    });
+    }
+    // First point where Gemini's blob:null download carries its suggested filename.
+    try {
+        noteDownload(item);
+    } catch {}
+    if (!isOwnDownload(item) && !isGeminiDownload(item)) {
+        // Ordinary download from any other site: untouched, synchronously.
+        suggest();
+        return false;
+    }
+    // Ours or Gemini's. The folder prefix may need restoring after a service-worker
+    // restart; only these downloads ever wait for that.
+    if (downloadPrefix || sessionHydrated) {
+        applyDownloadSuggestion(downloadPrefix, item, suggest);
+        return false;
+    }
+    sessionReadyPromise.then(
+        () => applyDownloadSuggestion(downloadPrefix, item, suggest),
+        () => suggest()
+    );
+    return true;
 }
+
+// The listener is registered ONLY while this extension needs it: a Gemini run is
+// active (a folder prefix is set) or our own chrome.downloads.download() saves are
+// pending. In this Chromium build, any registered onDeterminingFilename listener of
+// a more recently installed extension, even one that only calls an empty suggest(),
+// makes Chrome discard other extensions' requested filenames. Idle = not registered.
+function filenameEvent() {
+    return chrome.downloads && chrome.downloads.onDeterminingFilename;
+}
+function filenameHookEnabled() {
+    const ev = filenameEvent();
+    try {
+        return !!ev && typeof ev.hasListener === 'function' && ev.hasListener(onDeterminingFilenameHandler);
+    } catch {
+        return false;
+    }
+}
+function enableFilenameHook() {
+    const ev = filenameEvent();
+    if (!ev || filenameHookEnabled()) return;
+    try {
+        ev.addListener(onDeterminingFilenameHandler);
+    } catch {}
+}
+function disableFilenameHook() {
+    const ev = filenameEvent();
+    if (!ev || typeof ev.removeListener !== 'function') return;
+    try {
+        while (filenameHookEnabled()) ev.removeListener(onDeterminingFilenameHandler);
+    } catch {}
+}
+// Stale own-save entries (filename event never came) must not keep the hook alive.
+const PENDING_OWN_MAX_AGE_MS = 60000;
+function prunePendingOwn() {
+    const cutoff = Date.now() - PENDING_OWN_MAX_AGE_MS;
+    for (const map of [pendingOwnById, pendingOwnByUrl]) {
+        for (const [k, v] of map) if (!v || !v.at || v.at < cutoff) map.delete(k);
+    }
+}
+// Called whenever a reason to keep the hook may have ended.
+function maybeDisableFilenameHook() {
+    prunePendingOwn();
+    if (downloadPrefix || pendingOwnById.size || pendingOwnByUrl.size) return;
+    disableFilenameHook();
+}
+
+// Service-worker restart: nothing is registered at load. Once session state is back,
+// re-enable only if a run is still active. During a run the content script re-sends
+// set_download_prefix before every click, which wakes the worker and enables the
+// hook before Gemini's download starts.
+sessionReadyPromise.then(() => {
+    if (downloadPrefix) enableFilenameHook();
+});
 
 // Clean up tracking if a tab is closed, navigated, or debugger is detached by the user.
 chrome.debugger.onDetach.addListener((source) => {

@@ -1,11 +1,11 @@
 {
   "name": "gemini-bulk-image-downloader",
-  "version": "5.3.0",
+  "version": "5.3.2",
   "private": true,
   "scripts": {
     "lint": "eslint extension/*.js scripts/*.js tests/*.js",
     "format": "prettier -w extension/*.js scripts/*.js tests/*.js",
-    "test": "node tests/utils.test.js && node tests/background.test.js && node tests/integration.test.js && node tests/security.test.js && node tests/adversarial-concurrency.test.js",
+    "test": "node tests/utils.test.js && node tests/background.test.js && node tests/integration.test.js && node tests/security.test.js && node tests/adversarial-concurrency.test.js && node tests/download-ownership.test.js",
     "test:unit": "node tests/utils.test.js",
     "test:background": "node tests/background.test.js",
     "test:integration": "node tests/integration.test.js",

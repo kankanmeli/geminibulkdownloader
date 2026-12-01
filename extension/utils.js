@@ -349,6 +349,10 @@
         // If referrer is explicitly external, reject
         if (referrer && !ns.isGeminiReferrer(referrer)) return false;
 
+        // A data: URL says nothing about where it came from (any site or extension can
+        // make one, and Gemini never downloads that way in Chrome): needs a Gemini referrer.
+        if (/^data:/i.test(url) && !ns.isGeminiReferrer(referrer)) return false;
+
         // Gemini saves through a sandboxed iframe, so Chrome records the file as
         // blob:null/<uuid>. Any site's sandboxed download looks the same, so also require
         // Gemini's own filename (Gemini_Generated_Image_<id>.<ext>).

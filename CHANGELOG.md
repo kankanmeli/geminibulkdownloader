@@ -1,5 +1,25 @@
 # Changelog
 
+## 5.3.2 (2026-12-01)
+- **Fix: other extensions' downloads keep their filenames even when this extension was installed or reloaded more recently.**
+  - **Cause:** 5.3.1 answered other extensions' downloads with an empty `suggest()`, but in this Chromium build a registered `onDeterminingFilename` listener of a more recently installed extension still made Chrome discard their requested names. `blob:` URLs got GUID names in the Downloads root; `data:` URLs became `download.jpg`.
+  - **Fix:** the listener (`onDeterminingFilenameHandler`, logic unchanged) is now registered only while it is needed: from the moment a Gemini run sets its folder prefix, or while our own JPEG saves are pending. It is removed when the run's prefix is cleared (finished or cancelled, after the existing 8-second delay; tab closed or navigated; debugger detached) and no own saves are pending. Stale pending saves expire after 60 seconds. When the extension is idle, no listener exists.
+  - **Service-worker restart:** nothing is registered at load. After session state is restored, the hook comes back only if a run's prefix is still stored. During a run, the panel sends `set_download_prefix` before every click, which wakes the worker and enables the hook before Gemini's download starts.
+  - **Remaining window:** while a Gemini run is active (and for 8 seconds after), other extensions' downloads can still be affected.
+- Tests: `tests/download-ownership.test.js` rewritten around listener registration (idle = none, one per run, removed on finish/cancel/tab close/navigation/debugger detach, restart with or without an active run, interleaved own and foreign saves).
+
+## 5.3.1 (2026-12-01)
+- **Fix: no longer interferes with other extensions' downloads.** The `onDeterminingFilename` listener handled every download in the browser:
+  - Any `data:image/jpeg` download, from any extension, took one of our queued JPEG names, so other extensions' files were saved as `download.jpg` (and ours could lose their names).
+  - When the folder prefix wasn't in memory, it answered every download asynchronously, which made other extensions' `blob:` downloads land under GUID names.
+- Now:
+  - **Other extensions' downloads** (`byExtensionId` set and not ours) get an immediate empty `suggest()`, so Chrome keeps the filename they asked for.
+  - **Ordinary site downloads** get the same immediate empty `suggest()`.
+  - **Our own JPEG saves** are matched to their names by download id (or by their exact data URL until Chrome reports the id), never through a shared queue.
+  - **Gemini's own downloads** still get the chat folder; only these may wait for the folder to be restored after a service-worker restart.
+  - A `data:` URL alone no longer counts as a Gemini download.
+- Tests: new `tests/download-ownership.test.js` (foreign `data:`/`blob:` downloads, interleaving, cold start, ordinary downloads).
+
 ## 5.3.0 (2026-12-01)
 - **Update check:** opening the panel compares this version with `extension/manifest.json` on GitHub (`main`), at most every 12 hours; a newer version shows "Update available: vX (you have vY)" linking to the repo. "Check for updates" forces a check. Unpacked installs can't auto-update, so updating is still manual.
 - Panel title reads the version from the manifest.

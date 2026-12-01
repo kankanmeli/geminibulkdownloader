@@ -1,7 +1,7 @@
 # AGENTS.md — Gemini Bulk Image Downloader
 
 Handoff document for any human or AI agent.
-Last updated: 2026-12-01 (v5.3.0).
+Last updated: 2026-12-01 (v5.3.2).
 
 ## 1. Project identity
 - **Name:** Gemini Bulk Image Downloader (Universal) — "Auto-Pilot Pro"
@@ -11,7 +11,7 @@ Last updated: 2026-12-01 (v5.3.0).
 - **Owner:** `kankanmeli` (personal GitHub)
 - **Local folder (current, Windows):** `E:\AI Projects\geminibulkdownloader-main\` (not a git checkout). Originally developed on macOS.
 - **Extension unpacked directory:** `E:\AI Projects\geminibulkdownloader-main\extension\` — loaded unpacked in BrowserOS neo.
-- **Version:** 5.3.0 (manifest + package.json kept in sync via `npm run sync-version`)
+- **Version:** 5.3.2 (manifest + package.json kept in sync via `npm run sync-version`)
 - **Node.js 26 is installed** (Windows). `npm test` (147 tests), lint and typecheck pass for 5.2.0; CI runs on Node 24 (jsdom needs Node ≥ 22.15).
 - **Pushing:** this folder is not a git checkout. Clone the repo elsewhere, mirror the files in (excluding `.git`, `node_modules`), commit, push. Git and GitHub CLI are installed; `gh` is signed in as `kankanmeli`.
 
@@ -124,7 +124,7 @@ Debugger stays attached for the batch; detached on finish/stop/unload or user de
 - Gallery: Library (`/library`) tiles are found via `button[aria-label^="Preview or open"]`; Library downloads are 1408px JPEGs all named `Gemini_Generated_Image.jpeg` (chat downloads are 2×). Not improved yet; `/images` sample cards (gstatic) are filtered out.
 - Gemini's result messages are matched in English; the low-res size check (< 1.2× preview width) is the fallback.
 - Library/gallery and several failure paths (real "Couldn't download", real low-res message, Skip mid-wait, two-tab guard, Chrome multiple-download block) are untested live.
-- Post-download organization uses `onDeterminingFilename`; Chrome may ignore suggestions in some cases.
+- `onDeterminingFilename` is registered ONLY while a run is active (prefix set) or own saves are pending (`enableFilenameHook`/`maybeDisableFilenameHook`); being registered at all made this Chromium build drop other extensions' requested filenames when we were installed more recently. While registered, it must only influence our own saves (`byExtensionId === chrome.runtime.id`, matched by download id) and Gemini downloads; every other download (other extensions, ordinary sites) gets a synchronous empty `suggest()`. Never decide ownership by URL scheme. Covered by `tests/download-ownership.test.js`.
 
 ## 10. Git workflow
 - Single branch `main`, remote `origin` → GitHub.

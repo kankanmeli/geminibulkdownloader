@@ -1,4 +1,4 @@
-# Gemini Bulk Image Downloader (Auto-Pilot Pro) — v5.3.0
+# Gemini Bulk Image Downloader (Auto-Pilot Pro) — v5.3.2
 
 A Chrome extension (Manifest V3) that downloads every generated image in a Google Gemini chat at full resolution, one after another, without you clicking each download button.
 
